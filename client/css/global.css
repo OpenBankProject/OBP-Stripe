@@ -115,6 +115,10 @@ label {
   display: inline-block;
 }
 
+.login {
+  width:70px
+}
+
 /* Inputs */
 .sr-input,
 .sr-select,
