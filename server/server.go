@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,14 +13,35 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
-	"github.com/dghubble/oauth1"
 	"github.com/joho/godotenv"
-	"github.com/stripe/stripe-go/v72"
-	portalsession "github.com/stripe/stripe-go/v72/billingportal/session"
-	"github.com/stripe/stripe-go/v72/checkout/session"
-	"github.com/stripe/stripe-go/v72/webhook"
+	"github.com/stripe/stripe-go/v73"
+	portalsession "github.com/stripe/stripe-go/v73/billingportal/session"
+	"github.com/stripe/stripe-go/v73/checkout/session"
+	"github.com/stripe/stripe-go/v73/subscription"
+	"github.com/stripe/stripe-go/v76/webhook"
+	"golang.org/x/oauth2"
 )
+
+var (
+	oauthConfig = &oauth2.Config{
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
+			TokenURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
+			AuthStyle: 0,
+		},
+		Scopes: []string{"ReadAccountsBasic", "ReadAccountsDetail"},
+	}
+)
+
+// Set up map for storing OAuth States
+type StateInfo struct {
+	Timestamp time.Time
+}
+
+// This map will store the state values generated during /login
+var stateMap = make(map[string]StateInfo)
 
 func main() {
 	if err := godotenv.Load(); err != nil {
@@ -32,9 +56,15 @@ func main() {
 		URL:     "https://github.com/stripe-samples/checkout-single-subscription",
 	})
 
+	// Set up Oauth Config from .env
+	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
+	oauthConfig.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
+	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/oauth"
+
 	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
 	http.HandleFunc("/config", handleConfig)
-	http.HandleFunc("/oauth", handleOauth)
+	http.HandleFunc("/oauth", handleOauthCallback)
+	http.HandleFunc("/login", handleLogin)
 	//http.HandleFunc("/oauth/callback", handleOauthCallback)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
@@ -65,43 +95,59 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 /*
 The following code handles Oauth for OBP API. API_HOST needs to be set in the .env file in the /server directory.
 */
-func handleOauth(w http.ResponseWriter, r *http.Request) {
-	endpoint := oauth1.Endpoint{
-		RequestTokenURL: os.Getenv("API_HOST") + "/oauth/initiate",
-		AuthorizeURL:    os.Getenv("API_HOST") + "/oauth/authorize",
-		AccessTokenURL:  os.Getenv("API_HOST") + "/oauth/token",
-	}
-
-	config := oauth1.Config{
-		ConsumerKey:    os.Getenv("OAUTH_CONSUMER_KEY"),
-		ConsumerSecret: os.Getenv("OAUTH_CONSUMER_SECRET"),
-		CallbackURL:    os.Getenv("DOMAIN") + "/oauth",
-		Endpoint:       endpoint,
-	}
-	log.Println(config.CallbackURL)
-	// I don't know how to handle errors properly, so just writing the error out at the moment
-	// Request temporary credentials
-	requestToken, requestSecret, err := config.RequestToken()
+func generateRandomState() (string, error) {
+	// Generates a random state for Oauth, this is needed to prevent CSRF
+	bytes := make([]byte, 32)
+	_, err := rand.Read(bytes)
 	if err != nil {
-		writeJSON(w, nil, err)
+		return "", err
+	}
+	return base64.URLEncoding.EncodeToString(bytes), nil
+}
+
+func handleLogin(w http.ResponseWriter, r *http.Request) {
+	state, err := generateRandomState()
+	if err != nil {
+		http.Error(w, "Failed to generate state: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	// Use those temporary credentials to
-	authorizationURL, err := config.AuthorizationURL(requestToken)
-	if err != nil {
-		writeJSON(w, nil, err)
+	// Store state in backend
+	stateMap[state] = StateInfo{Timestamp: time.Now()}
+
+	verifier := oauth2.GenerateVerifier()
+	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier))
+	http.Redirect(w, r, url, http.StatusFound)
+}
+
+func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
+	state := r.FormValue("state")
+	if state == "" {
+		http.Error(w, "Missing state parameter", http.StatusBadRequest)
 		return
 	}
 
-	http.Redirect(w, r, authorizationURL.String(), http.StatusFound)
+	// Validate that the state matches the expected value
+	stateInfo, exists := stateMap[state]
+	if !exists || time.Since(stateInfo.Timestamp) > 5*time.Minute {
+		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
+		return
+	}
 
-	requestToken, verifier, err := oauth1.ParseAuthorizationCallback(r)
-	// handle err
-	accessToken, accessSecret, err := config.AccessToken(requestToken, requestSecret, verifier)
-	// handle error
-	token := oauth1.NewToken(accessToken, accessSecret)
+	// Clear the state
+	delete(stateMap, state)
+
+	code := r.FormValue("code")
+
+	// Obtain the access token
+	token, err := oauthConfig.Exchange(context.Background(), code)
+	if err != nil {
+		http.Error(w, "Failed to exchange token: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	log.Println(token)
+
 }
 
 func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
@@ -202,20 +248,20 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 	const MaxBodyBytes = int64(65536)
-	req.Body = http.MaxBytesReader(w, req.Body, MaxBodyBytes)
-	body, err := ioutil.ReadAll(req.Body)
-
+	bodyReader := http.MaxBytesReader(w, req.Body, MaxBodyBytes)
+	payload, err := ioutil.ReadAll(bodyReader)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading request body: %v\n", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 
-	event := stripe.Event{}
-
-	if err := json.Unmarshal(body, &event); err != nil {
-		fmt.Fprintf(os.Stderr, "⚠️  Webhook error while parsing basic request. %v\n", err.Error())
-		w.WriteHeader(http.StatusBadRequest)
+	endpointSecret := os.Getenv("STRIPE_WEBHOOK_SECRET")
+	signatureHeader := req.Header.Get("Stripe-Signature")
+	event, err := webhook.ConstructEvent(payload, signatureHeader, endpointSecret)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "⚠️  Webhook signature verification failed. %v\n", err)
+		w.WriteHeader(http.StatusBadRequest) // Return a 400 error on a bad signature
 		return
 	}
 
@@ -226,14 +272,42 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 	fmt.Println(event.Type)
 	//fmt.Println(string(marshaled))*/
 
-	var subscription_status string
-
+	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
 	case "customer.subscription.updated":
-		subscription_status = event.Data.Object["status"].(string)
+		var subscription stripe.Subscription
+		err := json.Unmarshal(event.Data.Raw, &subscription)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	case "checkout.session.completed":
+		subscription_id := event.Data.Object["subscription"].(string)
+
+		params := &stripe.SubscriptionParams{}
+		sub, err := subscription.Get(subscription_id, params)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error retrieving subscription: %v\n", err)
+			return
+		}
+
+		if sub.Status == "active" {
+			fmt.Println("Subscription Checkout Completed for customer, handle here...")
+		}
 	case "invoice.paid":
-		fmt.Println(event.Data.Object["subscription"])
-		if subscription_status == "active" {
+		// The invoice.paid event can be used in conjucntion with the subscription status being "active" to give access to our product
+		// We therefore check if the customer has a subscription and if it is currently active
+		subscription_id := event.Data.Object["subscription"].(string)
+
+		params := &stripe.SubscriptionParams{}
+		sub, err := subscription.Get(subscription_id, params)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error retrieving subscription: %v\n", err)
+			return
+		}
+
+		if sub.Status == "active" {
 			fmt.Println("Subscription Completed for customer, handle here...")
 		}
 	}
