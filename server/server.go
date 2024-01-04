@@ -27,9 +27,8 @@ import (
 var (
 	oauthConfig = &oauth2.Config{
 		Endpoint: oauth2.Endpoint{
-			AuthURL:   "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
-			TokenURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
-			AuthStyle: 0,
+			AuthURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
+			TokenURL: "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
 		},
 		Scopes: []string{"ReadAccountsBasic", "ReadAccountsDetail"},
 	}
@@ -59,17 +58,17 @@ func main() {
 	// Set up Oauth Config from .env
 	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
 	oauthConfig.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
-	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/oauth"
+	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/callback"
 
+	// Handlers for the different URLs
 	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
 	http.HandleFunc("/config", handleConfig)
-	http.HandleFunc("/oauth", handleOauthCallback)
+	http.HandleFunc("/callback", handleOauthCallback)
 	http.HandleFunc("/login", handleLogin)
 	//http.HandleFunc("/oauth/callback", handleOauthCallback)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
 	http.HandleFunc("/customer-portal", handleCustomerPortal)
-	http.HandleFunc("/webhook", handleWebhook)
 	http.HandleFunc("/webhook/subscriptions", handleSubscriptionsWebhook)
 	addr := "0.0.0.0:4242"
 	log.Printf("Listening on %s ...", addr)
@@ -115,8 +114,11 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Store state in backend
 	stateMap[state] = StateInfo{Timestamp: time.Now()}
 
-	verifier := oauth2.GenerateVerifier()
-	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier))
+	//verifier := oauth2.GenerateVerifier()
+	//login_challenge := oauth2.S256ChallengeOption(verifier)
+	param := oauth2.SetAuthURLParam("token_endpoint_auth_method", "client_secret_post")
+
+	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline, param)
 	http.Redirect(w, r, url, http.StatusFound)
 }
 
@@ -217,35 +219,6 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, ps.URL, http.StatusSeeOther)
 }
 
-func handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
-	}
-	b, err := ioutil.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		log.Printf("ioutil.ReadAll: %v", err)
-		return
-	}
-
-	event, err := webhook.ConstructEvent(b, r.Header.Get("Stripe-Signature"), os.Getenv("STRIPE_WEBHOOK_SECRET"))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		log.Printf("webhook.ConstructEvent: %v", err)
-		return
-	}
-
-	if event.Type == "invoice.paid" {
-		log.Println("Subscription Created, handle here...")
-	}
-
-	if event.Type != "checkout.session.completed" {
-		return
-	}
-
-}
-
 func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 	const MaxBodyBytes = int64(65536)
 	bodyReader := http.MaxBytesReader(w, req.Body, MaxBodyBytes)
@@ -270,7 +243,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		log.Fatalf("marshaling error: %s", err)
 	}
 	fmt.Println(event.Type)
-	//fmt.Println(string(marshaled))*/
+	fmt.Println(string(marshaled))*/
 
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
@@ -293,6 +266,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		}
 
 		if sub.Status == "active" {
+			handleSubscriptionCreated(sub)
 			fmt.Println("Subscription Checkout Completed for customer, handle here...")
 		}
 	case "invoice.paid":
@@ -347,4 +321,30 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 		log.Printf("io.Copy: %v", err)
 		return
 	}
+}
+
+func handleSubscriptionCancelled() {
+	// Email customer, remove customer from subscriptions database
+}
+
+func handleSubscriptionCreated(sub *stripe.Subscription) {
+	// Email customer reciept, add customer to subscriptions database
+	// Use the Stripe User on OBP-API to CreateNonPersonalUserAttribute for the user ID associated with
+	/*
+		Psuedocode:
+
+		userID = user ID of OBP API consumer that is logged in via OAuth
+
+		current_customerID = Stripe Customer ID that is associated with the current subscription
+
+		SELECT userID FROM stripeapp_DB where customerID = current_customerID
+
+		URL = {API_HOST}/obp/v5.1.0/users/{USER_ID}/non-personal/attributes
+
+		post(URL, {"subscription": "pro1"})
+
+	*/
+	customer_ID := sub.Customer.ID
+	log.Println(customer_ID)
+
 }
