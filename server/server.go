@@ -55,6 +55,34 @@ func main() {
 		URL:     "https://github.com/stripe-samples/checkout-single-subscription",
 	})
 
+	// DEBUG, testing if direct login works
+	tokenResponse := directLogin(os.Getenv("DIRECT_LOGIN_USERNAME"), os.Getenv("DIRECT_LOGIN_PASSWORD"), os.Getenv("DIRECT_LOGIN_CONSUMER_KEY"))
+	testUrl := "https://test.openbankproject.com/obp/v5.1.0/users/current/user_id"
+	testRequest, err := http.NewRequest("GET", testUrl, nil)
+	if err != nil {
+		log.Println(err)
+	}
+
+	fmt.Println(tokenResponse)
+	testRequest.Header = http.Header{
+		"Content-Type": {"application/json"},
+		"directlogin":  {fmt.Sprintf("token=%s", tokenResponse)},
+	}
+
+	fmt.Println(testRequest)
+	client := &http.Client{}
+	response, err := client.Do(testRequest)
+	if err != nil {
+		fmt.Println(err)
+	}
+	fmt.Println(testRequest.Method, testRequest.URL, "\n")
+	responseBytes, err := io.ReadAll(response.Body)
+	if err != nil {
+		fmt.Printf("Error reading response body: %s", err)
+	}
+	//read utf-8 encoded response
+	fmt.Println(string(responseBytes))
+
 	// Set up Oauth Config from .env
 	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
 	oauthConfig.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
@@ -64,7 +92,8 @@ func main() {
 	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
 	http.HandleFunc("/config", handleConfig)
 	http.HandleFunc("/callback", handleOauthCallback)
-	http.HandleFunc("/login", handleLogin)
+	http.Handle("/login", handleLogin)
+	http.HandleFunc("/direct-login", handleDirectLogin)
 	//http.HandleFunc("/oauth/callback", handleOauthCallback)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
@@ -104,7 +133,7 @@ func generateRandomState() (string, error) {
 	return base64.URLEncoding.EncodeToString(bytes), nil
 }
 
-func handleLogin(w http.ResponseWriter, r *http.Request) {
+func handleOauthLogin(w http.ResponseWriter, r *http.Request) {
 	state, err := generateRandomState()
 	if err != nil {
 		http.Error(w, "Failed to generate state: "+err.Error(), http.StatusInternalServerError)
@@ -116,10 +145,64 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	//verifier := oauth2.GenerateVerifier()
 	//login_challenge := oauth2.S256ChallengeOption(verifier)
-	param := oauth2.SetAuthURLParam("token_endpoint_auth_method", "client_secret_post")
 
-	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline, param)
+	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline)
 	http.Redirect(w, r, url, http.StatusFound)
+}
+
+func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	r.ParseForm()
+	username := r.PostFormValue("username")
+	password := r.PostFormValue("password")
+	consumerID := r.PostFormValue("consumerID")
+
+	token := directLogin(username, password, consumerID)
+
+}
+
+func directLogin(username string, password string, consumerKey string) (token string) {
+	// Handles Direct Login
+	// This is terrible security and needs to be changed to OAuth2 ASAP
+	// Using now because OAuth2 is broken
+	url := "https://test.openbankproject.com/my/logins/direct"
+
+	request, err := http.NewRequest("POST", url, nil)
+
+	if err != nil {
+		fmt.Println(err)
+	}
+
+	// Create the required headers
+	directLoginHeader := fmt.Sprintf("username=%s, password=%s, consumer_key=%s", username, password, consumerKey)
+	request.Header = http.Header{
+		"content-type": {"application/json"},
+		"directlogin":  {directLoginHeader},
+	}
+
+	// send the request
+	client := &http.Client{}
+	response, err := client.Do(request)
+	if err != nil {
+		fmt.Println(err)
+	}
+
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		fmt.Println(err)
+	}
+
+	type tokenResponse struct {
+		Token string
+	}
+	// Unpack JSON response into golang
+	var directLoginResponse tokenResponse
+	json.Unmarshal(responseBody, &directLoginResponse)
+
+	return directLoginResponse.Token
 }
 
 func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
@@ -140,9 +223,11 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	delete(stateMap, state)
 
 	code := r.FormValue("code")
+	client_id := oauth2.SetAuthURLParam("client_id", os.Getenv("OAUTH_CLIENT_ID"))
+	client_secret := oauth2.SetAuthURLParam("client_secret", os.Getenv("OAUTH_CLIENT_SECRET"))
 
 	// Obtain the access token
-	token, err := oauthConfig.Exchange(context.Background(), code)
+	token, err := oauthConfig.Exchange(context.Background(), code, client_id, client_secret)
 	if err != nil {
 		http.Error(w, "Failed to exchange token: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -229,6 +314,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Verify webhook signature
 	endpointSecret := os.Getenv("STRIPE_WEBHOOK_SECRET")
 	signatureHeader := req.Header.Get("Stripe-Signature")
 	event, err := webhook.ConstructEvent(payload, signatureHeader, endpointSecret)
@@ -247,6 +333,8 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
+	case "customer.created":
+
 	case "customer.subscription.updated":
 		var subscription stripe.Subscription
 		err := json.Unmarshal(event.Data.Raw, &subscription)
@@ -266,7 +354,8 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		}
 
 		if sub.Status == "active" {
-			handleSubscriptionCreated(sub)
+			customer_ID := sub.Customer.ID
+			log.Println(customer_ID)
 			fmt.Println("Subscription Checkout Completed for customer, handle here...")
 		}
 	case "invoice.paid":
@@ -321,30 +410,4 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 		log.Printf("io.Copy: %v", err)
 		return
 	}
-}
-
-func handleSubscriptionCancelled() {
-	// Email customer, remove customer from subscriptions database
-}
-
-func handleSubscriptionCreated(sub *stripe.Subscription) {
-	// Email customer reciept, add customer to subscriptions database
-	// Use the Stripe User on OBP-API to CreateNonPersonalUserAttribute for the user ID associated with
-	/*
-		Psuedocode:
-
-		userID = user ID of OBP API consumer that is logged in via OAuth
-
-		current_customerID = Stripe Customer ID that is associated with the current subscription
-
-		SELECT userID FROM stripeapp_DB where customerID = current_customerID
-
-		URL = {API_HOST}/obp/v5.1.0/users/{USER_ID}/non-personal/attributes
-
-		post(URL, {"subscription": "pro1"})
-
-	*/
-	customer_ID := sub.Customer.ID
-	log.Println(customer_ID)
-
 }

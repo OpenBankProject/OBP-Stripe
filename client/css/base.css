@@ -1,0 +1,32 @@
+.top-bar {
+    background-color: #252f2e;
+    height: 150px;
+    margin-bottom: 10px;
+}
+
+body {
+    background-color: #53b363;
+}
+
+.login-container {
+    background-color: aliceblue;
+    padding: 10px;
+    margin-top: 10px;
+}
+
+.subscription-container {
+    background-color: aliceblue;
+    padding: 10px;
+    margin-top: 10px;
+}
+
+.subscription-card {
+    width: 18rem;
+    margin: 0 auto;
+}
+
+.form-text {
+    margin-top: 0.25rem;
+    font-size: .875em;
+    color: #6c757d;
+}
