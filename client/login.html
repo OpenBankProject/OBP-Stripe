@@ -23,20 +23,20 @@
         </div>
         <div class="main-page">
             <div class="container rounded-3 login-container">
-                <form action="/direct-login" method="POST">
+                <form action="/direct-login" enctype="application/x-www-form-urlencoded" method="POST">
                     <div class="mb-3">
                         <label for="OBP-username" class="form-label">Username</label>
-                        <input type="text" class="form-control" id="OBP-username" aria-describedby="username-desc">
+                        <input type="text" class="form-control" id="OBP-username" name="username" aria-describedby="username-desc">
                         <div id="username-desc" class="form-text">Your OBP Username</div>
                     </div>
                     <div class="mb-3">
                         <label for="OBP-password" class="form-label">Password</label>
-                        <input type="text" class="form-control" id="OBP-username" aria-describedby="username-desc">
+                        <input type="password" class="form-control" id="OBP-password" name="password" aria-describedby="username-desc">
                         <div id="username-desc" class="form-text">Your OBP Password</div>
                     </div>
                     <div class="mb-3">
-                        <label for="OBP-consumer" class="form-label">Consumer ID</label>
-                        <input type="text" class="form-control" id="OBP-username" aria-describedby="username-desc">
+                        <label for="OBP-consumer-key" class="form-label">Consumer ID</label>
+                        <input type="text" class="form-control" id="OBP-consumer-key" name="consumerID" aria-describedby="username-desc">
                         <div id="username-desc" class="form-text">Your OBP Consumer ID. (You should have gotten this when you registered a consumer, if you haven't done this or need new credentials, register <a href="https://test.openbankproject.com/consumer-registration">here</a>.)</a></div>
                     </div>
                     <button type="submit" class="btn btn-primary">Log In</button>

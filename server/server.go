@@ -12,6 +12,7 @@ import (
 	"io/ioutil"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -92,9 +93,8 @@ func main() {
 	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
 	http.HandleFunc("/config", handleConfig)
 	http.HandleFunc("/callback", handleOauthCallback)
-	http.Handle("/login", handleLogin)
+	//http.HandleFunc("/login", handleOauthLogin)
 	http.HandleFunc("/direct-login", handleDirectLogin)
-	//http.HandleFunc("/oauth/callback", handleOauthCallback)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
 	http.HandleFunc("/customer-portal", handleCustomerPortal)
@@ -155,12 +155,82 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
+	// Retrieve Direct Login Credentials From Form
 	r.ParseForm()
 	username := r.PostFormValue("username")
 	password := r.PostFormValue("password")
 	consumerID := r.PostFormValue("consumerID")
 
+	log.Printf("Credentials used:\nUsername: %s\nPassword: %s\nConsumer Key: %s\n", username, password, consumerID)
+
+	// Get Direct Login Token
+	// TODO: Return error on page if direct login credentials are incorrect
 	token := directLogin(username, password, consumerID)
+	if token != "" {
+		log.Printf("Token Obtained Successfully: %s", token)
+	}
+
+	// Get User ID of logged in user
+	// Create HTTP request using GetCurrentUserID endpoint URL
+	currentUserUrlString := os.Getenv("API_HOST") + "/obp/v5.1.0/users/current/user_id"
+	request, err := http.NewRequest("GET", currentUserUrlString, nil)
+	if err != nil {
+		log.Println(err)
+	}
+	currentUserUrl, err := url.Parse(currentUserUrlString)
+	if err != nil {
+		panic(err)
+	}
+	request = request.WithContext(r.Context())
+	request.URL = currentUserUrl
+
+	// Set direct login token in the header
+	request.Header = http.Header{
+		"Content-Type": {"application/json"},
+		"directlogin":  {fmt.Sprintf("token=%s", token)},
+	}
+
+	// Send the request
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		fmt.Printf("Error sending request to OBP: %s\n", err)
+	}
+
+	// Read the response
+	responseBytes, err := io.ReadAll(response.Body)
+	if err != nil {
+		fmt.Printf("Error reading response body: %s", err)
+	}
+
+	log.Printf("User ID Endpoint Contacted, Response: %s", string(responseBytes))
+
+	// Unpack JSON response into golang
+	var data map[string]interface{}
+	json_err := json.Unmarshal(responseBytes, &data)
+	if json_err != nil {
+		fmt.Printf("Error unmarshalling JSON: %s", err)
+	}
+
+	currentUserID := data["user_id"].(string)
+
+	log.Printf("Obtained user ID: %s", currentUserID)
+
+	// Set cookie with UserID
+	userIDCookie := http.Cookie{
+		Name:     "OBP-userID",
+		Value:    currentUserID,
+		Path:     "/",
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteNoneMode,
+	}
+
+	http.SetCookie(w, &userIDCookie)
+
+	// Redirect Back to home page
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 
 }
 
@@ -168,9 +238,9 @@ func directLogin(username string, password string, consumerKey string) (token st
 	// Handles Direct Login
 	// This is terrible security and needs to be changed to OAuth2 ASAP
 	// Using now because OAuth2 is broken
-	url := "https://test.openbankproject.com/my/logins/direct"
+	directLoginUrl := os.Getenv("API_HOST") + "/my/logins/direct"
 
-	request, err := http.NewRequest("POST", url, nil)
+	request, err := http.NewRequest("POST", directLoginUrl, nil)
 
 	if err != nil {
 		fmt.Println(err)
@@ -242,6 +312,7 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
 	params := &stripe.CheckoutSessionParams{
