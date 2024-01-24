@@ -16,10 +16,11 @@ import (
 	"os"
 	"time"
 
+	"github.com/gorilla/sessions"
 	"github.com/joho/godotenv"
 	"github.com/stripe/stripe-go/v73"
 	portalsession "github.com/stripe/stripe-go/v73/billingportal/session"
-	"github.com/stripe/stripe-go/v73/checkout/session"
+	stripesession "github.com/stripe/stripe-go/v73/checkout/session"
 	"github.com/stripe/stripe-go/v73/subscription"
 	"github.com/stripe/stripe-go/v76/webhook"
 	"golang.org/x/oauth2"
@@ -35,6 +36,11 @@ var (
 	}
 )
 
+var (
+	// key must be 16, 24 or 32 bytes long (AES-128, AES-192 or AES-256)
+	store *sessions.CookieStore
+)
+
 // Set up map for storing OAuth States
 type StateInfo struct {
 	Timestamp time.Time
@@ -44,9 +50,15 @@ type StateInfo struct {
 var stateMap = make(map[string]StateInfo)
 
 func main() {
+
+	//Load environment variable
 	if err := godotenv.Load(); err != nil {
 		log.Fatalf("godotenv.Load: %v", err)
 	}
+
+	// Create session cookie store
+	key := []byte(os.Getenv("SESSION_SECRET"))
+	store = sessions.NewCookieStore(key)
 
 	stripe.Key = os.Getenv("STRIPE_SECRET_KEY")
 	// For sample support and debugging, not required for production:
@@ -55,34 +67,6 @@ func main() {
 		Version: "0.0.1",
 		URL:     "https://github.com/stripe-samples/checkout-single-subscription",
 	})
-
-	// DEBUG, testing if direct login works
-	tokenResponse := directLogin(os.Getenv("DIRECT_LOGIN_USERNAME"), os.Getenv("DIRECT_LOGIN_PASSWORD"), os.Getenv("DIRECT_LOGIN_CONSUMER_KEY"))
-	testUrl := "https://test.openbankproject.com/obp/v5.1.0/users/current/user_id"
-	testRequest, err := http.NewRequest("GET", testUrl, nil)
-	if err != nil {
-		log.Println(err)
-	}
-
-	fmt.Println(tokenResponse)
-	testRequest.Header = http.Header{
-		"Content-Type": {"application/json"},
-		"directlogin":  {fmt.Sprintf("token=%s", tokenResponse)},
-	}
-
-	fmt.Println(testRequest)
-	client := &http.Client{}
-	response, err := client.Do(testRequest)
-	if err != nil {
-		fmt.Println(err)
-	}
-	fmt.Println(testRequest.Method, testRequest.URL, "\n")
-	responseBytes, err := io.ReadAll(response.Body)
-	if err != nil {
-		fmt.Printf("Error reading response body: %s", err)
-	}
-	//read utf-8 encoded response
-	fmt.Println(string(responseBytes))
 
 	// Set up Oauth Config from .env
 	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
@@ -151,6 +135,19 @@ func handleOauthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
+	// Retrieve Session
+	session, err := store.Get(r, "SESSION")
+	session.Options = &sessions.Options{
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteNoneMode,
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	if r.Method != "POST" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
@@ -162,13 +159,15 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 	password := r.PostFormValue("password")
 	consumerID := r.PostFormValue("consumerID")
 
-	log.Printf("Credentials used:\nUsername: %s\nPassword: %s\nConsumer Key: %s\n", username, password, consumerID)
-
 	// Get Direct Login Token
 	// TODO: Return error on page if direct login credentials are incorrect
-	token := directLogin(username, password, consumerID)
+	token, err := directLogin(username, password, consumerID)
+	if err != nil {
+		log.Printf("Error obtaining direct login token: %s", err)
+	}
+
 	if token != "" {
-		log.Printf("Token Obtained Successfully: %s", token)
+		session.Values["authenticated"] = true
 	}
 
 	// Get User ID of logged in user
@@ -203,8 +202,6 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 		fmt.Printf("Error reading response body: %s", err)
 	}
 
-	log.Printf("User ID Endpoint Contacted, Response: %s", string(responseBytes))
-
 	// Unpack JSON response into golang
 	var data map[string]interface{}
 	json_err := json.Unmarshal(responseBytes, &data)
@@ -214,27 +211,20 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 
 	currentUserID := data["user_id"].(string)
 
-	log.Printf("Obtained user ID: %s", currentUserID)
+	session.Values["OBP_ID"] = currentUserID
 
-	// Set cookie with UserID
-	userIDCookie := http.Cookie{
-		Name:     "OBP-userID",
-		Value:    currentUserID,
-		Path:     "/",
-		MaxAge:   3600,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteNoneMode,
+	log.Printf("session values at dl: %#v", session.Values)
+	err = session.Save(r, w)
+	if err != nil {
+		log.Printf("Error saving session values: %s", err)
 	}
-
-	http.SetCookie(w, &userIDCookie)
 
 	// Redirect Back to home page
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 
 }
 
-func directLogin(username string, password string, consumerKey string) (token string) {
+func directLogin(username string, password string, consumerKey string) (token string, err error) {
 	// Handles Direct Login
 	// This is terrible security and needs to be changed to OAuth2 ASAP
 	// Using now because OAuth2 is broken
@@ -243,7 +233,7 @@ func directLogin(username string, password string, consumerKey string) (token st
 	request, err := http.NewRequest("POST", directLoginUrl, nil)
 
 	if err != nil {
-		fmt.Println(err)
+		log.Printf("Error creating request: %s", err)
 	}
 
 	// Create the required headers
@@ -272,7 +262,7 @@ func directLogin(username string, password string, consumerKey string) (token st
 	var directLoginResponse tokenResponse
 	json.Unmarshal(responseBody, &directLoginResponse)
 
-	return directLoginResponse.Token
+	return directLoginResponse.Token, nil
 }
 
 func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
@@ -308,11 +298,30 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		log.Printf("Error retrieving session in checkout handler")
+	}
+	// Check if user is authenticated
+	if auth, ok := session.Values["authenticated"].(bool); !ok || !auth {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	//Retrieve OBP_ID, return error if not
+	ID := session.Values["OBP_ID"]
+
+	if ID == nil {
+		log.Printf("Error retrieving OBP_ID from session: %s", err)
+		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
+	}
+
 	if r.Method != "POST" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
 
+	// Create stripe checkout session
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
 	params := &stripe.CheckoutSessionParams{
@@ -327,8 +336,9 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		},
 		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
 	}
+	params.AddMetadata("OBP_USER_ID", ID.(string))
 
-	s, err := session.New(params)
+	s, err := stripesession.New(params)
 	if err != nil {
 		writeJSON(w, nil, err)
 		return
@@ -337,12 +347,21 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCheckoutSession(w http.ResponseWriter, r *http.Request) {
+	session, err := store.Get(r, "SESSION")
+	log.Printf("Storing values in session:\n\n %#v", session.Values)
+	if err != nil {
+		log.Printf("Error retrieving session in checkout handler")
+	}
 	if r.Method != "GET" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
 	sessionID := r.URL.Query().Get("sessionId")
-	s, err := session.Get(sessionID, nil)
+	s, err := stripesession.Get(sessionID, nil)
+	session.Values["Stripe_Customer_ID"] = s.Customer.ID
+	metadata := s.Metadata
+	log.Printf("Storing values in session:\n %#v\n", session.Values)
+	log.Printf("Metadata from stripe session: %s", metadata)
 	writeJSON(w, s, err)
 }
 
@@ -356,7 +375,7 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 
 	// For demonstration purposes, we're using the Checkout session to retrieve the customer ID.
 	// Typically this is stored alongside the authenticated user in your database.
-	s, err := session.Get(sessionID, nil)
+	s, err := stripesession.Get(sessionID, nil)
 	if err != nil {
 		writeJSON(w, nil, err)
 		return
