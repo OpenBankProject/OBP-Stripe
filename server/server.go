@@ -49,6 +49,23 @@ type StateInfo struct {
 // This map will store the state values generated during /login
 var stateMap = make(map[string]StateInfo)
 
+type OBPUserAttribute struct {
+	UserAttributeID string    `json:"user_attribute_id"`
+	Name            string    `json:"name"`
+	Type            string    `json:"type"`
+	Value           string    `json:"value"`
+	InsertDate      time.Time `json:"insert_date"`
+}
+
+type OBPUserData struct {
+	UserID         string             `json:"user_id"`
+	Email          string             `json:"email"`
+	ProviderID     string             `json:"provider_id"`
+	Provider       string             `json:"provider"`
+	Username       string             `json:"username"`
+	UserAttributes []OBPUserAttribute `json:"user_attributes"`
+}
+
 func main() {
 
 	//Load environment variable
@@ -213,7 +230,7 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 
 	session.Values["OBP_ID"] = currentUserID
 
-	log.Printf("session values at dl: %#v", session.Values)
+	//log.Printf("session values at dl: %#v", session.Values)
 	err = session.Save(r, w)
 	if err != nil {
 		log.Printf("Error saving session values: %s", err)
@@ -249,10 +266,12 @@ func directLogin(username string, password string, consumerKey string) (token st
 	if err != nil {
 		fmt.Println(err)
 	}
-
 	responseBody, err := io.ReadAll(response.Body)
 	if err != nil {
 		fmt.Println(err)
+	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
+		err = fmt.Errorf("Error in direct login: %s", responseBody)
+		return
 	}
 
 	type tokenResponse struct {
@@ -312,7 +331,7 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	ID := session.Values["OBP_ID"]
 
 	if ID == nil {
-		log.Printf("Error retrieving OBP_ID from session: %s", err)
+		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
 		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
 	}
 
@@ -336,6 +355,7 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		},
 		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
 	}
+	// Pass OBP USER ID to stripe checkout session
 	params.AddMetadata("OBP_USER_ID", ID.(string))
 
 	s, err := stripesession.New(params)
@@ -347,21 +367,56 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCheckoutSession(w http.ResponseWriter, r *http.Request) {
-	session, err := store.Get(r, "SESSION")
-	log.Printf("Storing values in session:\n\n %#v", session.Values)
-	if err != nil {
-		log.Printf("Error retrieving session in checkout handler")
-	}
+	//session, err := store.Get(r, "SESSION")
+	//if err != nil {
+	//log.Printf("Error retrieving session in checkout handler")
+	//}
 	if r.Method != "GET" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
+	type userInfo struct {
+		obpUserID        string
+		stripeCustomerID string
+		subscriptionID   string
+	}
+	var checkedOutUser userInfo
 	sessionID := r.URL.Query().Get("sessionId")
 	s, err := stripesession.Get(sessionID, nil)
-	session.Values["Stripe_Customer_ID"] = s.Customer.ID
-	metadata := s.Metadata
-	log.Printf("Storing values in session:\n %#v\n", session.Values)
-	log.Printf("Metadata from stripe session: %s", metadata)
+	checkedOutUser.stripeCustomerID = s.Customer.ID
+	checkedOutUser.obpUserID = s.Metadata["OBP_USER_ID"]
+	checkedOutUser.subscriptionID = s.Subscription.ID
+	log.Printf("Checked out user data: %#v", checkedOutUser)
+
+	// Log in directly to OBP with stripe admin credentials
+	token, err := directLogin(os.Getenv("DIRECT_LOGIN_USERNAME"), os.Getenv("DIRECT_LOGIN_PASSWORD"), os.Getenv("DIRECT_LOGIN_CONSUMER_KEY"))
+	if err != nil {
+		log.Printf("Error getting stripe server to direct login to OBP API: %s", err)
+		// If server cannot log in, we should store checkedOutUser details for later when it can
+	}
+
+	// Add stripe customer ID and subscription ID to OBP User
+	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", checkedOutUser.obpUserID)
+	jsonBody, err := json.Marshal(
+		map[string]string{
+			"name":               "stripe_customer_ID",
+			"type":               "STRING",
+			"stripe_customer_ID": checkedOutUser.stripeCustomerID,
+		},
+	)
+	if err != nil {
+		log.Printf("Error creating JSON for OBP request: %s", err)
+	}
+
+	fmt.Println(getOBPUserAttribute("some_attribute_that_doesnt_exist", checkedOutUser.obpUserID, token))
+
+	// Assign new user attribute
+	_, err = callOBP(endpointUrl, "POST", jsonBody, token)
+	if err != nil {
+		log.Printf("Error sending subscription details to OBP API: %s", err)
+	}
+
 	writeJSON(w, s, err)
 }
 
@@ -500,4 +555,112 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 		log.Printf("io.Copy: %v", err)
 		return
 	}
+}
+
+func callOBP(endpoint string, method string, body []byte, token string) (data map[string]interface{}, err error) {
+	if token == "" {
+		err = fmt.Errorf("Error in call to OBP, Auth token empty!")
+	}
+	endpointString := os.Getenv("API_HOST") + endpoint
+
+	request, err := http.NewRequest(method, endpointString, nil)
+	if err != nil {
+		log.Printf("Error creating HTTP request to OBP: %s", err)
+		return nil, err
+	}
+
+	endpointUrl, err := url.Parse(endpointString)
+	if err != nil {
+		log.Printf("Error parsing given URL (%s). Returned Error: %s", endpointString, err)
+		return nil, err
+	}
+
+	request.URL = endpointUrl
+
+	// Set direct login token in the header
+	request.Header = http.Header{
+		"Content-Type": {"application/json"},
+		"directlogin":  {fmt.Sprintf("token=%s", token)},
+	}
+
+	// Send the request
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		log.Printf("Error sending request to OBP: %s\n", err)
+		return nil, err
+	}
+
+	// Read the response
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		log.Printf("Error reading response body: %s", err)
+		return nil, err
+	}
+
+	// Unpack JSON response into golang
+	json_err := json.Unmarshal(responseBody, &data)
+	if json_err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+func getOBPUserAttribute(attributeName string, userID string, auth_token string) (attributeValue string, err error) {
+	if auth_token == "" {
+		err = fmt.Errorf("Auth token empty!")
+		return "", err
+	}
+
+	getAttributeURL := os.Getenv("API_HOST") + fmt.Sprintf("/obp/v5.1.0/users/%s/attributes", userID)
+	request, err := http.NewRequest("GET", getAttributeURL, nil)
+	if err != nil {
+		err = fmt.Errorf("Error creating HTTP request to OBP: %s", err)
+		return "", err
+	}
+
+	// Set direct login token in the header
+	request.Header = http.Header{
+		"Content-Type": {"application/json"},
+		"directlogin":  {fmt.Sprintf("token=%s", auth_token)},
+	}
+
+	// Send the request
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		log.Printf("Error sending request to OBP: %s\n", err)
+		return "", err
+	}
+
+	// Read the response
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		log.Printf("Error reading response body: %s", err)
+		return "", err
+	}
+
+	var userData OBPUserData
+	// Unpack JSON response into golang
+	json_err := json.Unmarshal(responseBody, &userData)
+	if json_err != nil {
+		return "", err
+	}
+	if err != nil {
+		log.Printf("Error getting user attributes: %s", err)
+	}
+
+	var attributeFound bool
+	attributes := userData.UserAttributes
+	for _, attribute := range attributes {
+		if attribute.Name == attributeName {
+			attributeFound = true
+			return attribute.Value, nil
+		}
+	}
+
+	if !attributeFound {
+		err = fmt.Errorf("Attribute not found! Either not set or check spelling of attribute name.")
+	}
+
+	return "", err
 }
