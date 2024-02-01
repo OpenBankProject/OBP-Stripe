@@ -5,12 +5,12 @@
     <title>Stripe Checkout Sample</title>
     <meta name="description" content="A demo of Stripe Payment Intents" />
 
-    <link rel="icon" href="favicon.ico" type="image/x-icon" />
-    <link rel="stylesheet" href="css/normalize.css" />
-    <link rel="stylesheet" href="css/global.css" />
+    <link rel="icon" href="/static/img/favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="/static/css/normalize.css" />
+    <link rel="stylesheet" href="/static/css/global.css" />
     <!-- Load Stripe.js on your website. -->
     <script src="https://js.stripe.com/v3/"></script>
-    <script src="./script.js" defer></script>
+    <script src="/static/js/script.js" defer></script>
   </head>
 
   <body>
@@ -20,11 +20,15 @@
         <header class="sr-header">
           <div class="sr-header__logo">
             <img
-              src="/img/OBP_full_web.png"
+              src="/static/img/OBP_full_web.png"
               width="300"/>
-            <a href="/login.html"><button class="login">Login</button></a>
           </div>
         </header>
+        {{if .Authenticated}}
+          <span><p class="username-display" style="color:white">Logged in as {{ .OBPUserName}}</p></span><span><a href="/logout"><button class="login">Logout</button></a></span>
+        {{else}}
+          <a href="/login"><button class="login">Login</button></a>
+        {{end}}
         <h1>Choose a collaboration plan</h1>
 
         <div class="price-table-container">
@@ -32,7 +36,7 @@
             <form action="/create-checkout-session" method="POST">
               <input type="hidden" id="basicPrice" name="priceId">
               <img
-                src="/img/starter.png"
+                src="/static/img/starter.png"
                 width="120"
                 height="120"
                 />
@@ -46,7 +50,7 @@
             <form action="/create-checkout-session" method="POST">
               <input type="hidden" id="proPrice" name="priceId">
               <img
-                src="/img/professional.png"
+                src="/static/img/professional.png"
                 width="120"
                 height="120"
                 />

@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"io/ioutil"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"time"
 
@@ -66,6 +66,11 @@ type OBPUserData struct {
 	UserAttributes []OBPUserAttribute `json:"user_attributes"`
 }
 
+type HomePageInfo struct {
+	Authenticated bool
+	OBPUserName   string
+}
+
 func main() {
 
 	//Load environment variable
@@ -90,11 +95,15 @@ func main() {
 	oauthConfig.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
 	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/callback"
 
+	// Handle Serving static files
+	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR")))))
+
 	// Handlers for the different URLs
-	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
+	http.HandleFunc("/", handleHomePage)
 	http.HandleFunc("/config", handleConfig)
 	http.HandleFunc("/callback", handleOauthCallback)
-	//http.HandleFunc("/login", handleOauthLogin)
+	http.HandleFunc("/login", handleOauthLogin)
+	http.HandleFunc("/logout", handleLogout)
 	http.HandleFunc("/direct-login", handleDirectLogin)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
@@ -103,6 +112,63 @@ func main() {
 	addr := "0.0.0.0:4242"
 	log.Printf("Listening on %s ...", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
+}
+
+func handleHomePage(w http.ResponseWriter, r *http.Request) {
+	// Create a new session
+	session, err := store.Get(r, "SESSION")
+	session.Options = &sessions.Options{
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteNoneMode,
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Default to unauthenticated home page view
+	data := HomePageInfo{
+		Authenticated: false,
+	}
+
+	// Get data from the session, these are set during log in
+	if session.Values["authenticated"] != nil {
+		data.Authenticated = session.Values["authenticated"].(bool)
+		data.OBPUserName = session.Values["OBP_USERNAME"].(string)
+	}
+
+	// Render the template
+	tmpl, err := template.ParseFiles(os.Getenv("TEMPLATE_DIR") + "/home.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Render the template
+	err = tmpl.Execute(w, data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+}
+
+func handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	// Handles the display of the direct login page, only required until we get Oauth working
+	// Find the template
+	tmpl, err := template.ParseFiles(os.Getenv("TEMPLATE_DIR") + "/login.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Render the template
+	err = tmpl.Execute(w, nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 }
 
 func handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -154,12 +220,6 @@ func handleOauthLogin(w http.ResponseWriter, r *http.Request) {
 func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 	// Retrieve Session
 	session, err := store.Get(r, "SESSION")
-	session.Options = &sessions.Options{
-		MaxAge:   3600,
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteNoneMode,
-	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -187,48 +247,23 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 		session.Values["authenticated"] = true
 	}
 
-	// Get User ID of logged in user
-	// Create HTTP request using GetCurrentUserID endpoint URL
-	currentUserUrlString := os.Getenv("API_HOST") + "/obp/v5.1.0/users/current/user_id"
-	request, err := http.NewRequest("GET", currentUserUrlString, nil)
+	// Get information on OBP User like ID, Username, Email etc.
+	userJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token)
 	if err != nil {
-		log.Println(err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
-	currentUserUrl, err := url.Parse(currentUserUrlString)
+
+	var currentUserData OBPUserData
+	err = json.Unmarshal(userJSON, &currentUserData)
 	if err != nil {
-		panic(err)
-	}
-	request = request.WithContext(r.Context())
-	request.URL = currentUserUrl
-
-	// Set direct login token in the header
-	request.Header = http.Header{
-		"Content-Type": {"application/json"},
-		"directlogin":  {fmt.Sprintf("token=%s", token)},
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 
-	// Send the request
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		fmt.Printf("Error sending request to OBP: %s\n", err)
-	}
-
-	// Read the response
-	responseBytes, err := io.ReadAll(response.Body)
-	if err != nil {
-		fmt.Printf("Error reading response body: %s", err)
-	}
-
-	// Unpack JSON response into golang
-	var data map[string]interface{}
-	json_err := json.Unmarshal(responseBytes, &data)
-	if json_err != nil {
-		fmt.Printf("Error unmarshalling JSON: %s", err)
-	}
-
-	currentUserID := data["user_id"].(string)
-
-	session.Values["OBP_ID"] = currentUserID
+	session.Values["OBP_USER_ID"] = currentUserData.UserID
+	session.Values["OBP_USERNAME"] = currentUserData.Username
+	session.Values["email"] = currentUserData.Email
 
 	//log.Printf("session values at dl: %#v", session.Values)
 	err = session.Save(r, w)
@@ -239,6 +274,31 @@ func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
 	// Redirect Back to home page
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 
+}
+
+func handleLogout(w http.ResponseWriter, r *http.Request) {
+	// Get the session
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Revoke user authentication
+	session.Values["authenticated"] = false
+
+	// Destroy the session
+	session.Options.MaxAge = -1
+
+	// Save the session to persist the changes and destroy it
+	err = session.Save(r, w)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Redirect the user to the home page
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func directLogin(username string, password string, consumerKey string) (token string, err error) {
@@ -327,8 +387,8 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	//Retrieve OBP_ID, return error if not
-	ID := session.Values["OBP_ID"]
+	//Retrieve OBP_USER_ID, TODO: return error if not
+	ID := session.Values["OBP_USER_ID"]
 
 	if ID == nil {
 		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
@@ -398,24 +458,22 @@ func handleCheckoutSession(w http.ResponseWriter, r *http.Request) {
 
 	// Add stripe customer ID and subscription ID to OBP User
 	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", checkedOutUser.obpUserID)
-	jsonBody, err := json.Marshal(
+	customerIdJson, err := json.Marshal(
 		map[string]string{
-			"name":               "stripe_customer_ID",
-			"type":               "STRING",
-			"stripe_customer_ID": checkedOutUser.stripeCustomerID,
+			"name":  "stripe_customer_ID",
+			"type":  "STRING",
+			"value": checkedOutUser.stripeCustomerID,
 		},
 	)
 	if err != nil {
 		log.Printf("Error creating JSON for OBP request: %s", err)
 	}
-
-	fmt.Println(getOBPUserAttribute("some_attribute_that_doesnt_exist", checkedOutUser.obpUserID, token))
-
-	// Assign new user attribute
-	_, err = callOBP(endpointUrl, "POST", jsonBody, token)
+	_, err = callOBP(endpointUrl, "POST", customerIdJson, token)
 	if err != nil {
 		log.Printf("Error sending subscription details to OBP API: %s", err)
 	}
+
+	fmt.Println(getOBPUserAttribute("stripe_customer_ID", checkedOutUser.obpUserID, token))
 
 	writeJSON(w, s, err)
 }
@@ -557,7 +615,12 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 	}
 }
 
-func callOBP(endpoint string, method string, body []byte, token string) (data map[string]interface{}, err error) {
+func callOBP(endpoint string, method string, body []byte, token string) (responseBody []byte, err error) {
+	/*
+		Makes a call to OBP API given an endpoint, method, body, and authentication token
+		Returns json responseBody to unmarshal as needed or an error
+	*/
+
 	if token == "" {
 		err = fmt.Errorf("Error in call to OBP, Auth token empty!")
 	}
@@ -568,14 +631,6 @@ func callOBP(endpoint string, method string, body []byte, token string) (data ma
 		log.Printf("Error creating HTTP request to OBP: %s", err)
 		return nil, err
 	}
-
-	endpointUrl, err := url.Parse(endpointString)
-	if err != nil {
-		log.Printf("Error parsing given URL (%s). Returned Error: %s", endpointString, err)
-		return nil, err
-	}
-
-	request.URL = endpointUrl
 
 	// Set direct login token in the header
 	request.Header = http.Header{
@@ -591,57 +646,33 @@ func callOBP(endpoint string, method string, body []byte, token string) (data ma
 	}
 
 	// Read the response
-	responseBody, err := io.ReadAll(response.Body)
+	responseBody, err = io.ReadAll(response.Body)
 	if err != nil {
 		log.Printf("Error reading response body: %s", err)
 		return nil, err
 	}
 
-	// Unpack JSON response into golang
-	json_err := json.Unmarshal(responseBody, &data)
-	if json_err != nil {
-		return nil, err
-	}
-
-	return data, nil
+	return responseBody, nil
 }
 
 func getOBPUserAttribute(attributeName string, userID string, auth_token string) (attributeValue string, err error) {
+	/*
+		Gets the value of a named user attribute for the user with userID.
+		If no value is passed to attributeName, return a list of user attributes for the user.
+	*/
+	//Check if auth token has been passed
 	if auth_token == "" {
 		err = fmt.Errorf("Auth token empty!")
 		return "", err
 	}
 
-	getAttributeURL := os.Getenv("API_HOST") + fmt.Sprintf("/obp/v5.1.0/users/%s/attributes", userID)
-	request, err := http.NewRequest("GET", getAttributeURL, nil)
-	if err != nil {
-		err = fmt.Errorf("Error creating HTTP request to OBP: %s", err)
-		return "", err
-	}
-
-	// Set direct login token in the header
-	request.Header = http.Header{
-		"Content-Type": {"application/json"},
-		"directlogin":  {fmt.Sprintf("token=%s", auth_token)},
-	}
-
-	// Send the request
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		log.Printf("Error sending request to OBP: %s\n", err)
-		return "", err
-	}
-
-	// Read the response
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		log.Printf("Error reading response body: %s", err)
-		return "", err
-	}
+	//Call obp endpoint
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/attributes", userID)
+	jsonResponse, err := callOBP(endpoint, "GET", nil, auth_token)
 
 	var userData OBPUserData
 	// Unpack JSON response into golang
-	json_err := json.Unmarshal(responseBody, &userData)
+	json_err := json.Unmarshal(jsonResponse, &userData)
 	if json_err != nil {
 		return "", err
 	}
@@ -649,18 +680,30 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 		log.Printf("Error getting user attributes: %s", err)
 	}
 
+	// Iterate over user attributes to find the one with the given attributeName, assign its value to attributeValue
 	var attributeFound bool
 	attributes := userData.UserAttributes
 	for _, attribute := range attributes {
 		if attribute.Name == attributeName {
 			attributeFound = true
-			return attribute.Value, nil
+			attributeValue = attribute.Value
 		}
 	}
 
-	if !attributeFound {
-		err = fmt.Errorf("Attribute not found! Either not set or check spelling of attribute name.")
+	if attributeName == "" || !attributeFound {
+		// Return formatted string of attributes
+		var formattedAttributes string
+		for _, attribute := range userData.UserAttributes {
+			formattedAttributes += fmt.Sprintf("[UserAttributeID: %s,\n Name: %s,\n Type: %s,\n Value: %s,\n Date: %s]\n",
+				attribute.UserAttributeID, attribute.Name, attribute.Type, attribute.Value, attribute.InsertDate)
+		}
+		if !attributeFound {
+			err = fmt.Errorf("Error: attribute \"%s\" not found! Attributes currently set on this user: \n%s", attributeName, formattedAttributes)
+			return "", err
+		} else {
+			return formattedAttributes, nil
+		}
 	}
 
-	return "", err
+	return attributeValue, nil
 }
