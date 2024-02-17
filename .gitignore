@@ -1,4 +1,5 @@
 .env
+.apisandboxenv
 .DS_Store
 .vscode/*
 !.vscode/extensions.json

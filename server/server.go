@@ -78,7 +78,7 @@ type HomePageInfo struct {
 func main() {
 
 	//Load environment variable
-	if err := godotenv.Load(); err != nil {
+	if err := godotenv.Load(".apisandboxenv"); err != nil {
 		log.Fatalf("godotenv.Load: %v", err)
 	}
 
@@ -93,13 +93,8 @@ func main() {
 	key := []byte(os.Getenv("SESSION_SECRET"))
 	store = sessions.NewCookieStore(key)
 
+	// set the webhook signing secret key
 	stripe.Key = os.Getenv("STRIPE_SECRET_KEY")
-	// For sample support and debugging, not required for production:
-	stripe.SetAppInfo(&stripe.AppInfo{
-		Name:    "stripe-samples/checkout-single-subscription",
-		Version: "0.0.1",
-		URL:     "https://github.com/stripe-samples/checkout-single-subscription",
-	})
 
 	// Set up Oauth Config from .env
 	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
@@ -115,7 +110,7 @@ func main() {
 	http.HandleFunc("/", handleHomePage)
 	http.HandleFunc("/config", handleConfig)
 	http.HandleFunc("/callback", handleOauthCallback)
-	http.HandleFunc("/login", handleOauthLogin)
+	http.HandleFunc("/login", handleLoginPage)
 	http.HandleFunc("/logout", handleLogout)
 	http.HandleFunc("/direct-login", handleDirectLogin)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
@@ -253,6 +248,7 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Validate that the state matches the expected value
 	state := r.FormValue("state")
+	fmt.Println(state)
 	if state == "" {
 		http.Error(w, "Missing state parameter", http.StatusBadRequest)
 		return
@@ -274,8 +270,6 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "Failed to exchange token: "+err.Error(), http.StatusInternalServerError)
 		return
-	} else {
-		log.Printf("Successful token exchange, token: %s", token.AccessToken)
 	}
 
 	// Set authenticated status in the session, store the access token
@@ -289,7 +283,6 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		log.Println(err)
-		panic(err)
 	}
 	var currentUserData OBPUserData
 	err = json.Unmarshal(userIDJSON, &currentUserData)
@@ -618,12 +611,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	/*marshaled, err := json.MarshalIndent(event.Data.Object, "", "   ")
-	if err != nil {
-		log.Fatalf("marshaling error: %s", err)
-	}
-	fmt.Println(event.Type)
-	fmt.Println(string(marshaled))*/
+	fmt.Printf("Event %s received\n", event.Type)
 
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
@@ -634,6 +622,8 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 			log.Printf("Error parsing webhook JSON for event (%s): %s", event.Type, err)
 		}
 
+		fmt.Printf("Customer: %s\n", prettyStringJSON(customer))
+
 	case "customer.subscription.updated":
 		var subscription stripe.Subscription
 		err := json.Unmarshal(event.Data.Raw, &subscription)
@@ -643,26 +633,83 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	case "checkout.session.completed":
-		// Unmarshal Stripe Customer object into golang
-		var customer stripe.Customer
-		err := customer.UnmarshalJSON(event.Data.Raw)
+		// DEBUG Print the event in the logs
+		fmt.Printf("Data: %s\n", prettyStringJSON(event))
+
+		// Unmarshal the stripe checkout session into go struct
+		var sessionData stripe.CheckoutSession
+		err := json.Unmarshal(event.Data.Raw, &sessionData)
 		if err != nil {
-			log.Printf("Error parsing webhook JSON for event (%s): %s", event.Type, err)
+			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 
-		subscription_id := event.Data.Object["subscription"].(string)
+		// Get everything we need from stripe to store in OBP
+		stripe_customer_ID := sessionData.Customer.ID
+		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
+		subscription_ID := sessionData.Subscription.ID
 
-		params := &stripe.SubscriptionParams{}
-		sub, err := subscription.Get(subscription_id, params)
+		// Check if OBP user already has a customer ID (edge case), if not associate their OBP user with a stripe customer ID
+		stripe_customer_ID_from_OBP, _ := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
+		if stripe_customer_ID_from_OBP != "" {
+			log.Printf("OBP user %s has already registered with stripe! Their stripe customer ID is: %s", obp_user_ID, stripe_customer_ID_from_OBP)
+		} else {
+			// Associate stripe customer ID with OBP user ID on OBP
+			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+			customerIdJson, err := json.Marshal(
+				map[string]string{
+					"name":  "STRIPE_CUSTOMER_ID",
+					"type":  "STRING",
+					"value": stripe_customer_ID,
+				},
+			)
+
+			//	DEBUG
+			fmt.Println(string(customerIdJson))
+
+			if err != nil {
+				log.Printf("Error creating JSON for OBP request: %s", err)
+			}
+			_, err = callOBP(endpointUrl, "POST", customerIdJson, serverDirectLoginToken, true)
+			if err != nil {
+				log.Printf("Error sending stripe customer ID to OBP API: %s", err)
+			}
+
+		}
+
+		// DEBUG: Print user attributes for OBP user to make sure they have been set
+		attribs, err := getOBPUserAttribute("", obp_user_ID, serverDirectLoginToken)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error retrieving subscription: %v\n", err)
+			log.Printf("Error getting stripe customerID from OBP: %s", err)
+		}
+		fmt.Println(attribs)
+
+		// Retrieve subscription from stripe, to check if it is active
+		params := &stripe.SubscriptionParams{}
+		sub, err := subscription.Get(subscription_ID, params)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obp_user_ID, err)
 			return
 		}
 
 		if sub.Status == "active" {
-			customer_ID := sub.Customer.ID
-			log.Println(customer_ID)
-			fmt.Println("Subscription Checkout Completed for customer, handle here...")
+			// We can now provision the user with the CanCreateBank Role
+			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obp_user_ID)
+			entitlementJSON, err := json.Marshal(
+				map[string]string{
+					"bank_id":   "",
+					"role_name": "CanCreateBank",
+				},
+			)
+			if err != nil {
+				log.Printf("Error creating JSON for OBP request: %s", err)
+			}
+			_, err = callOBP(endpointUrl, "POST", entitlementJSON, serverDirectLoginToken, true)
+			if err != nil {
+				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
+			}
+
 		}
 	case "invoice.paid":
 		// The invoice.paid event can be used in conjucntion with the subscription status being "active" to give access to our product
@@ -687,6 +734,15 @@ type errResp struct {
 	Error struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+func prettyStringJSON(data interface{}) string {
+	//Prints json in a nice format
+	marshaled, err := json.MarshalIndent(data, "", "   ")
+	if err != nil {
+		log.Fatalf("marshaling error: %s", err)
+	}
+	return string(marshaled)
 }
 
 func writeJSON(w http.ResponseWriter, v interface{}, err error) {
@@ -729,7 +785,7 @@ func callOBP(endpoint string, method string, body []byte, token string, directlo
 	}
 	endpointString := os.Getenv("API_HOST") + endpoint
 
-	request, err := http.NewRequest(method, endpointString, nil)
+	request, err := http.NewRequest(method, endpointString, bytes.NewBuffer(body))
 	if err != nil {
 		log.Printf("Error creating HTTP request to OBP: %s", err)
 		return nil, err
