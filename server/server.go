@@ -53,6 +53,8 @@ var stateMap = make(map[string]StateInfo)
 // Initialise variable to hold the servers OBP direct login token
 var serverDirectLoginToken string
 
+//TODO: there are loads of user attribute structs here, can we make them all into one or does that break the code?
+
 type OBPUserAttribute struct {
 	UserAttributeID string    `json:"user_attribute_id"`
 	Name            string    `json:"name"`
@@ -73,6 +75,24 @@ type OBPUserData struct {
 type HomePageInfo struct {
 	Authenticated bool
 	OBPUserName   string
+}
+
+type OBPNonPersonalUserAttribute struct {
+	// Name must be in all caps and with underscores i.e. STRIPE_CUSTOMER_ID
+	Name string `json:"name"`
+	// Type must be in all caps and be one of "STRING", "INTEGER", "DOUBLE" or DATE_WITH_DAY"
+	Type string `json:"type"`
+	// Value is the value of the attribute, will be converted according to the Type
+	Value string `json:"value"`
+}
+
+type OBPNonPersonalUserAttributeResponse struct {
+	UserAttributeID string    `json:"user_attribute_id"`
+	Name            string    `json:"name"`
+	Type            string    `json:"type"`
+	Value           string    `json:"value"`
+	IsPersonal      bool      `json:"is_personal"`
+	InsertDate      time.Time `json:"insert_date"`
 }
 
 func main() {
@@ -567,23 +587,31 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	r.ParseForm()
-	sessionID := r.PostFormValue("sessionId")[0:]
 
-	// For demonstration purposes, we're using the Checkout session to retrieve the customer ID.
-	// Typically this is stored alongside the authenticated user in your database.
-	s, err := stripesession.Get(sessionID, nil)
+	// Get session
+	session, err := store.Get(r, "SESSION")
 	if err != nil {
-		writeJSON(w, nil, err)
+		log.Printf("Error retrieving session in checkout handler")
+	}
+	// Check if user is authenticated
+	if auth, ok := session.Values["authenticated"].(bool); !ok || !auth {
+		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
+	}
+
+	// Retrieve stripe customer ID from OBP
+	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", session.Values["OBP_USER_ID"].(string), serverDirectLoginToken)
+	if err != nil {
+		log.Printf("Error getting stripe customer ID from OBP: %s", err)
 	}
 
 	// The URL to which the user is redirected when they are done managing
 	// billing in the portal.
 	returnURL := os.Getenv("DOMAIN")
 
+	// Create a new customer portal session
 	params := &stripe.BillingPortalSessionParams{
-		Customer:  stripe.String(s.Customer.ID),
+		Customer:  stripe.String(stripe_customer_ID),
 		ReturnURL: stripe.String(returnURL),
 	}
 	ps, _ := portalsession.New(params)
@@ -656,25 +684,14 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 			log.Printf("OBP user %s has already registered with stripe! Their stripe customer ID is: %s", obp_user_ID, stripe_customer_ID_from_OBP)
 		} else {
 			// Associate stripe customer ID with OBP user ID on OBP
-			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
-			customerIdJson, err := json.Marshal(
-				map[string]string{
-					"name":  "STRIPE_CUSTOMER_ID",
-					"type":  "STRING",
-					"value": stripe_customer_ID,
+			CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "STRIPE_CUSTOMER_ID",
+					Type:  "STRING",
+					Value: stripe_customer_ID,
 				},
+				obp_user_ID,
 			)
-
-			//	DEBUG
-			fmt.Println(string(customerIdJson))
-
-			if err != nil {
-				log.Printf("Error creating JSON for OBP request: %s", err)
-			}
-			_, err = callOBP(endpointUrl, "POST", customerIdJson, serverDirectLoginToken, true)
-			if err != nil {
-				log.Printf("Error sending stripe customer ID to OBP API: %s", err)
-			}
 
 		}
 
@@ -709,6 +726,9 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 			if err != nil {
 				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
 			}
+
+			// Also add a NonPersonalUserAttribute of "sub"
+			// For now we can call this "plan1", in future maybe different subscription plans will be added
 
 		}
 	case "invoice.paid":
@@ -877,4 +897,20 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 	}
 
 	return attributeValue, nil
+}
+
+func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string) (NonPersonalUserAttributeResponse, error) {
+	// Associate stripe customer ID with OBP user ID on OBP
+	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+	attributeJSON, err := json.Marshal(attribute)
+
+	if err != nil {
+		return fmt.Errorf("Error creating JSON for OBP request: %s", err)
+	}
+	response, err := callOBP(endpointUrl, "POST", attributeJSON, serverDirectLoginToken, true)
+	if err != nil {
+		return fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
+	}
+
+	return nil
 }
