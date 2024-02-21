@@ -55,21 +55,13 @@ var serverDirectLoginToken string
 
 //TODO: there are loads of user attribute structs here, can we make them all into one or does that break the code?
 
-type OBPUserAttribute struct {
-	UserAttributeID string    `json:"user_attribute_id"`
-	Name            string    `json:"name"`
-	Type            string    `json:"type"`
-	Value           string    `json:"value"`
-	InsertDate      time.Time `json:"insert_date"`
-}
-
 type OBPUserData struct {
-	UserID         string             `json:"user_id"`
-	Email          string             `json:"email"`
-	ProviderID     string             `json:"provider_id"`
-	Provider       string             `json:"provider"`
-	Username       string             `json:"username"`
-	UserAttributes []OBPUserAttribute `json:"user_attributes"`
+	UserID         string                        `json:"user_id"`
+	Email          string                        `json:"email"`
+	ProviderID     string                        `json:"provider_id"`
+	Provider       string                        `json:"provider"`
+	Username       string                        `json:"username"`
+	UserAttributes []OBPNonPersonalUserAttribute `json:"user_attributes"`
 }
 
 type HomePageInfo struct {
@@ -78,27 +70,24 @@ type HomePageInfo struct {
 }
 
 type OBPNonPersonalUserAttribute struct {
+	// ID assigned by OBP after attribute is set on a user
+	UserAttributeID string `json:"user_attribute_id"`
 	// Name must be in all caps and with underscores i.e. STRIPE_CUSTOMER_ID
 	Name string `json:"name"`
 	// Type must be in all caps and be one of "STRING", "INTEGER", "DOUBLE" or DATE_WITH_DAY"
 	Type string `json:"type"`
 	// Value is the value of the attribute, will be converted according to the Type
 	Value string `json:"value"`
-}
-
-type OBPNonPersonalUserAttributeResponse struct {
-	UserAttributeID string    `json:"user_attribute_id"`
-	Name            string    `json:"name"`
-	Type            string    `json:"type"`
-	Value           string    `json:"value"`
-	IsPersonal      bool      `json:"is_personal"`
-	InsertDate      time.Time `json:"insert_date"`
+	// Defines whether the attribute can be changed by the user, for Non Personal attributes this is false
+	IsPersonal bool `json:"is_personal"`
+	// Date and time when the attribute was created
+	InsertDate time.Time `json:"insert_date"`
 }
 
 func main() {
 
 	//Load environment variable
-	if err := godotenv.Load(".apisandboxenv"); err != nil {
+	if err := godotenv.Load(); err != nil {
 		log.Fatalf("godotenv.Load: %v", err)
 	}
 
@@ -130,7 +119,7 @@ func main() {
 	http.HandleFunc("/", handleHomePage)
 	http.HandleFunc("/config", handleConfig)
 	http.HandleFunc("/callback", handleOauthCallback)
-	http.HandleFunc("/login", handleLoginPage)
+	http.HandleFunc("/login", handleOauthLogin)
 	http.HandleFunc("/logout", handleLogout)
 	http.HandleFunc("/direct-login", handleDirectLogin)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
@@ -164,7 +153,7 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 	// Get data from the session, these are set during log in
 	if session.Values["authenticated"] == "true" || session.Values["OBP_USER_ID"] != nil {
 		data.Authenticated = session.Values["authenticated"].(bool)
-		data.OBPUserName = session.Values["OBP_USER_ID"].(string)
+		data.OBPUserName = session.Values["OBP_USERNAME"].(string)
 	}
 
 	// Render the template
@@ -268,7 +257,6 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Validate that the state matches the expected value
 	state := r.FormValue("state")
-	fmt.Println(state)
 	if state == "" {
 		http.Error(w, "Missing state parameter", http.StatusBadRequest)
 		return
@@ -328,7 +316,7 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session.Values["email"] = currentUserData.Email
+	session.Values["OBP_USERNAME"] = currentUserData.Username
 
 	//log.Printf("session values after Oauth2: %#v", session.Values)
 
@@ -846,7 +834,7 @@ func callOBP(endpoint string, method string, body []byte, token string, directlo
 	return responseBody, nil
 }
 
-func getOBPUserAttribute(attributeName string, userID string, auth_token string) (attributeValue string, err error) {
+func getOBPUserAttribute(attributeName string, userID string, auth_token string) (attribute string, err error) {
 	/*
 		Gets the value of a named user attribute for the user with userID.
 		If no value is passed to attributeName, return a list of user attributes for the user.
@@ -858,7 +846,7 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 	}
 
 	//Call obp endpoint
-	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/attributes", userID)
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", userID)
 	jsonResponse, err := callOBP(endpoint, "GET", nil, auth_token, true)
 
 	var userData OBPUserData
@@ -877,7 +865,7 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 	for _, attribute := range attributes {
 		if attribute.Name == attributeName {
 			attributeFound = true
-			attributeValue = attribute.Value
+			return attribute.Value, nil
 		}
 	}
 
@@ -896,21 +884,26 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 		}
 	}
 
-	return attributeValue, nil
+	return "", nil
 }
 
-func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string) (NonPersonalUserAttributeResponse, error) {
+func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string) (*OBPNonPersonalUserAttribute, error) {
 	// Associate stripe customer ID with OBP user ID on OBP
 	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
 	attributeJSON, err := json.Marshal(attribute)
 
 	if err != nil {
-		return fmt.Errorf("Error creating JSON for OBP request: %s", err)
+		return nil, fmt.Errorf("Error creating JSON for OBP request: %s", err)
 	}
 	response, err := callOBP(endpointUrl, "POST", attributeJSON, serverDirectLoginToken, true)
 	if err != nil {
-		return fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
+		return nil, fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
+	}
+	var attributeResponse OBPNonPersonalUserAttribute
+	err = json.Unmarshal(response, &attributeResponse)
+	if err != nil {
+		return nil, fmt.Errorf("Error reading response body for CreateNonPersonalUserAttribute on OBP: %s", err)
 	}
 
-	return nil
+	return &attributeResponse, nil
 }
