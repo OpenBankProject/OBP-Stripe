@@ -65,8 +65,10 @@ type OBPUserData struct {
 }
 
 type HomePageInfo struct {
-	Authenticated bool
-	OBPUserName   string
+	Authenticated    bool
+	IsSubscribed     bool
+	OBPUserName      string
+	SubscriptionPlan string
 }
 
 type OBPNonPersonalUserAttribute struct {
@@ -145,14 +147,16 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Default to unauthenticated home page view
-	data := HomePageInfo{
-		Authenticated: false,
-	}
+	// Data to construct hoe page template
+	var data HomePageInfo
 
-	// Get data from the session, these are set during log in
-	if session.Values["authenticated"] == "true" || session.Values["OBP_USER_ID"] != nil {
+	// Get data from the session to create the template, these are set during log in
+	if session.Values["authenticated"] != nil {
 		data.Authenticated = session.Values["authenticated"].(bool)
+		if session.Values["is_subscribed"].(bool) {
+			data.IsSubscribed = true
+			data.SubscriptionPlan = session.Values["OBP_SUBSCRIPTION_PLAN"].(string)
+		}
 		data.OBPUserName = session.Values["OBP_USERNAME"].(string)
 	}
 
@@ -302,6 +306,7 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	session.Values["OBP_USER_ID"] = currentUserData.UserID
 
 	// Obtain other info on User from OBP using direct login and OBP-Stripe-user
+	//TODO: for whatever reason, we are not getting the user email from OBP, we should use this email to autofill the stripe billing page
 	userEndpointUrl := fmt.Sprintf("/obp/v5.0.0/users/user_id/%s", currentUserData.UserID)
 	userJSON, err := callOBP(userEndpointUrl, "GET", nil, serverDirectLoginToken, true)
 	if err != nil {
@@ -314,6 +319,18 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+
+	// Check if user has an active subscription, sore bool in session
+	sub, err := getOBPUserAttribute("SUBSCRIPTION", currentUserData.UserID, serverDirectLoginToken)
+	if err != nil {
+		log.Printf("Warning: error checking if user has already subscribed: %s", err)
+	}
+	if sub != "" {
+		session.Values["is_subscribed"] = true
+		session.Values["OBP_SUBSCRIPTION_PLAN"] = sub
+	} else {
+		session.Values["is_subscribed"] = false
 	}
 
 	session.Values["OBP_USERNAME"] = currentUserData.Username
@@ -664,23 +681,34 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		// Get everything we need from stripe to store in OBP
 		stripe_customer_ID := sessionData.Customer.ID
 		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
-		subscription_ID := sessionData.Subscription.ID
+		stripe_subscription_ID := sessionData.Subscription.ID
 
-		// Check if OBP user already has a customer ID (edge case), if not associate their OBP user with a stripe customer ID
-		stripe_customer_ID_from_OBP, _ := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
-		if stripe_customer_ID_from_OBP != "" {
-			log.Printf("OBP user %s has already registered with stripe! Their stripe customer ID is: %s", obp_user_ID, stripe_customer_ID_from_OBP)
-		} else {
-			// Associate stripe customer ID with OBP user ID on OBP
-			CreateNonPersonalUserAttribute(
-				OBPNonPersonalUserAttribute{
-					Name:  "STRIPE_CUSTOMER_ID",
-					Type:  "STRING",
-					Value: stripe_customer_ID,
-				},
-				obp_user_ID,
-			)
+		// Associate stripe customer ID with OBP
+		_, err = CreateNonPersonalUserAttribute(
+			OBPNonPersonalUserAttribute{
+				Name:  "STRIPE_CUSTOMER_ID",
+				Type:  "STRING",
+				Value: stripe_customer_ID,
+			},
+			obp_user_ID,
+			serverDirectLoginToken,
+		)
+		if err != nil {
+			log.Printf("Error assigning stripe customer: %s", err)
+		}
 
+		// Associate stripe subscription ID with OBP
+		_, err = CreateNonPersonalUserAttribute(
+			OBPNonPersonalUserAttribute{
+				Name:  "STRIPE_SUBSCRIPTION_ID",
+				Type:  "STRING",
+				Value: stripe_subscription_ID,
+			},
+			obp_user_ID,
+			serverDirectLoginToken,
+		)
+		if err != nil {
+			log.Printf("Error assigning stripe subscription ID: %s", err)
 		}
 
 		// DEBUG: Print user attributes for OBP user to make sure they have been set
@@ -692,7 +720,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 
 		// Retrieve subscription from stripe, to check if it is active
 		params := &stripe.SubscriptionParams{}
-		sub, err := subscription.Get(subscription_ID, params)
+		sub, err := subscription.Get(stripe_subscription_ID, params)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obp_user_ID, err)
 			return
@@ -715,10 +743,22 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
 			}
 
-			// Also add a NonPersonalUserAttribute of "sub"
+			// Add a NonPersonalUserAttribute of "SUBSCRIPTION"
 			// For now we can call this "plan1", in future maybe different subscription plans will be added
-
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "SUBSCRIPTION",
+					Type:  "STRING",
+					Value: "plan1",
+				},
+				obp_user_ID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error setting subscription attribute: %s", err)
+			}
 		}
+
 	case "invoice.paid":
 		// The invoice.paid event can be used in conjucntion with the subscription status being "active" to give access to our product
 		// We therefore check if the customer has a subscription and if it is currently active
@@ -841,7 +881,7 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 	*/
 	//Check if auth token has been passed
 	if auth_token == "" {
-		err = fmt.Errorf("Auth token empty!")
+		err = fmt.Errorf("auth token empty")
 		return "", err
 	}
 
@@ -877,7 +917,7 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 				attribute.UserAttributeID, attribute.Name, attribute.Type, attribute.Value, attribute.InsertDate)
 		}
 		if !attributeFound {
-			err = fmt.Errorf("Error: attribute \"%s\" not found! Attributes currently set on this user: \n%s", attributeName, formattedAttributes)
+			err = fmt.Errorf("error: attribute \"%s\" not found! Attributes currently set on this user: \n%s", attributeName, formattedAttributes)
 			return "", err
 		} else {
 			return formattedAttributes, nil
@@ -887,23 +927,39 @@ func getOBPUserAttribute(attributeName string, userID string, auth_token string)
 	return "", nil
 }
 
-func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string) (*OBPNonPersonalUserAttribute, error) {
-	// Associate stripe customer ID with OBP user ID on OBP
-	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string, auth_token string) (response []byte, err error) {
+	/*
+		Associates a non personal user attribute to an OBP user.
+		Checks first to see if an attribute hasn't already been set.
+	*/
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+
+	// Check if attribute does not already exist, return error if it does
+	response, err = callOBP(endpoint, "GET", nil, auth_token, true)
+	if err != nil {
+		return nil, err
+	}
+	var userData OBPUserData
+	json_err := json.Unmarshal(response, &userData)
+	if json_err != nil {
+		return nil, err
+	}
+	existingAttributes := userData.UserAttributes
+	for _, existingAttribute := range existingAttributes {
+		if attribute.Name == existingAttribute.Name {
+			return nil, fmt.Errorf("attribute \"%s\" already exists on this user: %s", attribute.Name, prettyStringJSON(existingAttribute))
+		}
+	}
+
 	attributeJSON, err := json.Marshal(attribute)
 
 	if err != nil {
 		return nil, fmt.Errorf("Error creating JSON for OBP request: %s", err)
 	}
-	response, err := callOBP(endpointUrl, "POST", attributeJSON, serverDirectLoginToken, true)
+	response, err = callOBP(endpoint, "POST", attributeJSON, auth_token, true)
 	if err != nil {
 		return nil, fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
 	}
-	var attributeResponse OBPNonPersonalUserAttribute
-	err = json.Unmarshal(response, &attributeResponse)
-	if err != nil {
-		return nil, fmt.Errorf("Error reading response body for CreateNonPersonalUserAttribute on OBP: %s", err)
-	}
 
-	return &attributeResponse, nil
+	return response, nil
 }

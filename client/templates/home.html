@@ -25,44 +25,42 @@
           </div>
         </header>
         {{if .Authenticated}}
-          <span><p class="username-display" style="color:white">Logged in as {{ .OBPUserName}}</p></span><span><a href="/logout"><button class="login">Logout</button></a></span>
+            <span><p class="username-display" style="color:white">Logged in as {{ .OBPUserName}}</p></span><span><a href="/logout"><button class="login">Logout</button></a></span>
+            {{if .IsSubscribed}}
+                <div class="subscribed-panel">
+                  <h1>Subscribed to plan: {{ .SubscriptionPlan}}</h1>
+                  <form action="/customer-portal" method="POST">
+                    <button class="manage-subscription">Manage Subscription</button>
+                  </form>
+                </div>
+            {{else}}
+                <h1>Choose a collaboration plan</h1>
+                <div class="price-table-container">
+                    <section>
+                        <form action="/create-checkout-session" method="POST">
+                            <input type="hidden" id="basicPrice" name="priceId">
+                            <img src="/static/img/starter.png" width="120" height="120" />
+                            <div class="name">Starter</div>
+                            <div class="price">$12</div>
+                            <div class="duration">per month</div>
+                            <button id="basic-plan-btn">Select</button>
+                        </form>
+                    </section>
+                    <section>
+                        <form action="/create-checkout-session" method="POST">
+                            <input type="hidden" id="proPrice" name="priceId">
+                            <img src="/static/img/professional.png" width="120" height="120" />
+                            <div class="name">Professional</div>
+                            <div class="price">$18</div>
+                            <div class="duration">per month</div>
+                            <button id="pro-plan-btn">Select</button>
+                        </form>
+                    </section>
+                </div>
+            {{end}}
         {{else}}
-          <a href="/login"><button class="login">Login</button></a>
+            <a href="/login"><button class="login">Login</button></a>
         {{end}}
-        <h1>Choose a collaboration plan</h1>
-
-        <div class="price-table-container">
-          <section>
-            <form action="/create-checkout-session" method="POST">
-              <input type="hidden" id="basicPrice" name="priceId">
-              <img
-                src="/static/img/starter.png"
-                width="120"
-                height="120"
-                />
-              <div class="name">Starter</div>
-              <div class="price">$12</div>
-              <div class="duration">per month</div>
-              <button id="basic-plan-btn">Select</button>
-            </form>
-          </section>
-          <section>
-            <form action="/create-checkout-session" method="POST">
-              <input type="hidden" id="proPrice" name="priceId">
-              <img
-                src="/static/img/professional.png"
-                width="120"
-                height="120"
-                />
-              <div class="name">Professional</div>
-              <div class="price">$18</div>
-              <div class="duration">per month</div>
-              <button id="pro-plan-btn">Select</button>
-            </form>
-          </section>
-        </div>
-      </div>
-    </div>
-    <div id="error-message" class="error-message"></div>
+        <div id="error-message" class="error-message"></div>
   </body>
 </html>
