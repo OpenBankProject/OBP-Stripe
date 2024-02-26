@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"io/ioutil"
 	"log"
@@ -15,24 +16,30 @@ import (
 	"os"
 	"time"
 
+	"github.com/gorilla/sessions"
 	"github.com/joho/godotenv"
 	"github.com/stripe/stripe-go/v73"
 	portalsession "github.com/stripe/stripe-go/v73/billingportal/session"
-	"github.com/stripe/stripe-go/v73/checkout/session"
+	stripesession "github.com/stripe/stripe-go/v73/checkout/session"
 	"github.com/stripe/stripe-go/v73/subscription"
 	"github.com/stripe/stripe-go/v76/webhook"
 	"golang.org/x/oauth2"
 )
 
 var (
+	// Initiate Oauth Configuration, auth and token URLS are overwritten by values in .env
 	oauthConfig = &oauth2.Config{
 		Endpoint: oauth2.Endpoint{
-			AuthURL:   "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
-			TokenURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
-			AuthStyle: 0,
+			AuthURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
+			TokenURL: "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
 		},
 		Scopes: []string{"ReadAccountsBasic", "ReadAccountsDetail"},
 	}
+)
+
+var (
+	// key must be 16, 24 or 32 bytes long (AES-128, AES-192 or AES-256)
+	store *sessions.CookieStore
 )
 
 // Set up map for storing OAuth States
@@ -43,37 +50,146 @@ type StateInfo struct {
 // This map will store the state values generated during /login
 var stateMap = make(map[string]StateInfo)
 
+// Initialise variable to hold the servers OBP direct login token
+var serverDirectLoginToken string
+
+//TODO: there are loads of user attribute structs here, can we make them all into one or does that break the code?
+
+type OBPUserData struct {
+	UserID         string                        `json:"user_id"`
+	Email          string                        `json:"email"`
+	ProviderID     string                        `json:"provider_id"`
+	Provider       string                        `json:"provider"`
+	Username       string                        `json:"username"`
+	UserAttributes []OBPNonPersonalUserAttribute `json:"user_attributes"`
+}
+
+type HomePageInfo struct {
+	Authenticated    bool
+	IsSubscribed     bool
+	OBPUserName      string
+	SubscriptionPlan string
+}
+
+type OBPNonPersonalUserAttribute struct {
+	// ID assigned by OBP after attribute is set on a user
+	UserAttributeID string `json:"user_attribute_id"`
+	// Name must be in all caps and with underscores i.e. STRIPE_CUSTOMER_ID
+	Name string `json:"name"`
+	// Type must be in all caps and be one of "STRING", "INTEGER", "DOUBLE" or DATE_WITH_DAY"
+	Type string `json:"type"`
+	// Value is the value of the attribute, will be converted according to the Type
+	Value string `json:"value"`
+	// Defines whether the attribute can be changed by the user, for Non Personal attributes this is false
+	IsPersonal bool `json:"is_personal"`
+	// Date and time when the attribute was created
+	InsertDate time.Time `json:"insert_date"`
+}
+
 func main() {
+
+	//Load environment variable
 	if err := godotenv.Load(); err != nil {
 		log.Fatalf("godotenv.Load: %v", err)
 	}
 
+	var err error
+	// Obtain direct login token for Server to communicate with OBP
+	serverDirectLoginToken, err = directLogin(os.Getenv("DIRECT_LOGIN_USERNAME"), os.Getenv("DIRECT_LOGIN_PASSWORD"), os.Getenv("DIRECT_LOGIN_CONSUMER_KEY"))
+	if err != nil {
+		log.Panicf("Could not obtain a server-side Direct Login Token: %s", err)
+	}
+
+	// Create session cookie store
+	key := []byte(os.Getenv("SESSION_SECRET"))
+	store = sessions.NewCookieStore(key)
+
+	// set the webhook signing secret key
 	stripe.Key = os.Getenv("STRIPE_SECRET_KEY")
-	// For sample support and debugging, not required for production:
-	stripe.SetAppInfo(&stripe.AppInfo{
-		Name:    "stripe-samples/checkout-single-subscription",
-		Version: "0.0.1",
-		URL:     "https://github.com/stripe-samples/checkout-single-subscription",
-	})
 
 	// Set up Oauth Config from .env
 	oauthConfig.ClientID = os.Getenv("OAUTH_CLIENT_ID")
 	oauthConfig.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
-	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/oauth"
+	oauthConfig.RedirectURL = os.Getenv("DOMAIN") + "/callback"
+	oauthConfig.Endpoint.AuthURL = os.Getenv("OAUTH_AUTH_URL")
+	oauthConfig.Endpoint.TokenURL = os.Getenv("OAUTH_TOKEN_URL")
 
-	http.Handle("/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR"))))
+	// Handle Serving static files
+	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir(os.Getenv("STATIC_DIR")))))
+
+	// Handlers for the different URLs
+	http.HandleFunc("/", handleHomePage)
 	http.HandleFunc("/config", handleConfig)
-	http.HandleFunc("/oauth", handleOauthCallback)
-	http.HandleFunc("/login", handleLogin)
-	//http.HandleFunc("/oauth/callback", handleOauthCallback)
+	http.HandleFunc("/callback", handleOauthCallback)
+	http.HandleFunc("/login", handleOauthLogin)
+	http.HandleFunc("/logout", handleLogout)
+	http.HandleFunc("/direct-login", handleDirectLogin)
 	http.HandleFunc("/create-checkout-session", handleCreateCheckoutSession)
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
 	http.HandleFunc("/customer-portal", handleCustomerPortal)
-	http.HandleFunc("/webhook", handleWebhook)
 	http.HandleFunc("/webhook/subscriptions", handleSubscriptionsWebhook)
 	addr := "0.0.0.0:4242"
 	log.Printf("Listening on %s ...", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
+}
+
+func handleHomePage(w http.ResponseWriter, r *http.Request) {
+	// Create a new session
+	session, err := store.Get(r, "SESSION")
+	session.Options = &sessions.Options{
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteNoneMode,
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Data to construct hoe page template
+	var data HomePageInfo
+
+	// Get data from the session to create the template, these are set during log in
+	if session.Values["authenticated"] != nil {
+		data.Authenticated = session.Values["authenticated"].(bool)
+		if session.Values["is_subscribed"].(bool) {
+			data.IsSubscribed = true
+			data.SubscriptionPlan = session.Values["OBP_SUBSCRIPTION_PLAN"].(string)
+		}
+		data.OBPUserName = session.Values["OBP_USERNAME"].(string)
+	}
+
+	// Render the template
+	tmpl, err := template.ParseFiles(os.Getenv("TEMPLATE_DIR") + "/home.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Render the template
+	err = tmpl.Execute(w, data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+}
+
+func handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	// Handles the display of the direct login page, only required until we get Oauth working
+	// Find the template
+	tmpl, err := template.ParseFiles(os.Getenv("TEMPLATE_DIR") + "/login.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Render the template
+	err = tmpl.Execute(w, nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 }
 
 func handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +221,12 @@ func generateRandomState() (string, error) {
 	return base64.URLEncoding.EncodeToString(bytes), nil
 }
 
-func handleLogin(w http.ResponseWriter, r *http.Request) {
+func handleOauthLogin(w http.ResponseWriter, r *http.Request) {
+	/*
+		Handle what happens when the "login" button is pressed
+		Generate random state as a CSRF protection, store that state for later
+		Redirect to authorization server
+	*/
 	state, err := generateRandomState()
 	if err != nil {
 		http.Error(w, "Failed to generate state: "+err.Error(), http.StatusInternalServerError)
@@ -115,19 +236,35 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Store state in backend
 	stateMap[state] = StateInfo{Timestamp: time.Now()}
 
-	verifier := oauth2.GenerateVerifier()
-	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier))
+	//verifier := oauth2.GenerateVerifier()
+	//login_challenge := oauth2.S256ChallengeOption(verifier)
+
+	url := oauthConfig.AuthCodeURL(state, oauth2.AccessTypeOffline)
+	// Set the authentication method to 'private_key_jwt'
+
 	http.Redirect(w, r, url, http.StatusFound)
 }
 
 func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
+	/*
+		Handle what happens after authorization on the oauth2 server
+		Check that returned state is same as the original state to prevent CSRF, then clear it
+		Obtain the auth code from the url parameters
+		Exchange the auth code for the access token
+	*/
+	// Start a new session
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Validate that the state matches the expected value
 	state := r.FormValue("state")
 	if state == "" {
 		http.Error(w, "Missing state parameter", http.StatusBadRequest)
 		return
 	}
-
-	// Validate that the state matches the expected value
 	stateInfo, exists := stateMap[state]
 	if !exists || time.Since(stateInfo.Timestamp) > 5*time.Minute {
 		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
@@ -135,26 +272,236 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear the state
-	delete(stateMap, state)
+	defer delete(stateMap, state)
 
+	// Get the auth code from the url parameters
 	code := r.FormValue("code")
 
-	// Obtain the access token
+	// Exchange the auth code for the access token
 	token, err := oauthConfig.Exchange(context.Background(), code)
 	if err != nil {
 		http.Error(w, "Failed to exchange token: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	log.Println(token)
+	// Set authenticated status in the session, store the access token
+	if token.AccessToken != "" {
+		session.Values["authenticated"] = true
+		session.Values["Oauth2-AccessToken"] = token.Extra("id_token")
+	}
 
+	// Obtain USER ID from OBP as OAuth2-Authenticated User
+	userIDJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, session.Values["Oauth2-AccessToken"].(string), false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Println(err)
+	}
+	var currentUserData OBPUserData
+	err = json.Unmarshal(userIDJSON, &currentUserData)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	session.Values["OBP_USER_ID"] = currentUserData.UserID
+
+	// Obtain other info on User from OBP using direct login and OBP-Stripe-user
+	//TODO: for whatever reason, we are not getting the user email from OBP, we should use this email to autofill the stripe billing page
+	userEndpointUrl := fmt.Sprintf("/obp/v5.0.0/users/user_id/%s", currentUserData.UserID)
+	userJSON, err := callOBP(userEndpointUrl, "GET", nil, serverDirectLoginToken, true)
+	if err != nil {
+		//TODO: this currently shows an error page to the end user, but the user should not be able to see the OBP error message
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	err = json.Unmarshal(userJSON, &currentUserData)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Check if user has an active subscription, sore bool in session
+	sub, err := getOBPUserAttribute("SUBSCRIPTION", currentUserData.UserID, serverDirectLoginToken)
+	if err != nil {
+		log.Printf("Warning: error checking if user has already subscribed: %s", err)
+	}
+	if sub != "" {
+		session.Values["is_subscribed"] = true
+		session.Values["OBP_SUBSCRIPTION_PLAN"] = sub
+	} else {
+		session.Values["is_subscribed"] = false
+	}
+
+	session.Values["OBP_USERNAME"] = currentUserData.Username
+
+	//log.Printf("session values after Oauth2: %#v", session.Values)
+
+	err = session.Save(r, w)
+	if err != nil {
+		log.Printf("Error saving session values: %s", err)
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
+func handleDirectLogin(w http.ResponseWriter, r *http.Request) {
+	// Retrieve Session
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
 	if r.Method != "POST" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
+	// Retrieve Direct Login Credentials From Form
+	r.ParseForm()
+	username := r.PostFormValue("username")
+	password := r.PostFormValue("password")
+	consumerID := r.PostFormValue("consumerID")
+
+	// Get Direct Login Token
+	// TODO: Return error on page if direct login credentials are incorrect
+	token, err := directLogin(username, password, consumerID)
+	if err != nil {
+		log.Printf("Error obtaining direct login token: %s", err)
+	}
+
+	if token != "" {
+		session.Values["authenticated"] = true
+	}
+
+	// Get information on OBP User like ID, Username, Email etc.
+	userJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var currentUserData OBPUserData
+	err = json.Unmarshal(userJSON, &currentUserData)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	session.Values["OBP_USER_ID"] = currentUserData.UserID
+	session.Values["OBP_USERNAME"] = currentUserData.Username
+	session.Values["email"] = currentUserData.Email
+
+	//log.Printf("session values at dl: %#v", session.Values)
+	err = session.Save(r, w)
+	if err != nil {
+		log.Printf("Error saving session values: %s", err)
+	}
+
+	// Redirect Back to home page
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+
+}
+
+func handleLogout(w http.ResponseWriter, r *http.Request) {
+	// Get the session
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// Revoke user authentication
+	session.Values["authenticated"] = false
+
+	// Destroy the session
+	session.Options.MaxAge = -1
+
+	// Save the session to persist the changes and destroy it
+	err = session.Save(r, w)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	//TODO: end session on oauth2 endpoint and logout (revoke access?) See config below:
+	/*
+		"revocation_endpoint":"https://apisandbox-oauth2.openbankproject.com/hydra-public/oauth2/revoke","backchannel_logout_supported":true,"backchannel_logout_session_supported":true,"frontchannel_logout_supported":true,"frontchannel_logout_session_supported":true,"end_session_endpoint":"https://apisandbox-oauth2.openbankproject.com/hydra-public/oauth2/sessions/logout"
+	*/
+
+	// Redirect the user to the home page
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func directLogin(username string, password string, consumerKey string) (token string, err error) {
+	// Handles Direct Login
+	// This is terrible security and needs to be changed to OAuth2 ASAP
+	// Using now because OAuth2 is broken
+	directLoginUrl := os.Getenv("API_HOST") + "/my/logins/direct"
+
+	request, err := http.NewRequest("POST", directLoginUrl, nil)
+
+	if err != nil {
+		log.Printf("Error creating request: %s", err)
+	}
+
+	// Create the required headers
+	directLoginHeader := fmt.Sprintf("username=%s, password=%s, consumer_key=%s", username, password, consumerKey)
+	request.Header = http.Header{
+		"content-type": {"application/json"},
+		"directlogin":  {directLoginHeader},
+	}
+
+	// send the request
+	client := &http.Client{}
+	response, err := client.Do(request)
+	if err != nil {
+		fmt.Println(err)
+	}
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		fmt.Println(err)
+	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
+		err = fmt.Errorf("Error in direct login: %s", responseBody)
+		return
+	}
+
+	type tokenResponse struct {
+		Token string
+	}
+	// Unpack JSON response into golang
+	var directLoginResponse tokenResponse
+	json.Unmarshal(responseBody, &directLoginResponse)
+
+	return directLoginResponse.Token, nil
+}
+
+func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
+	session, err := store.Get(r, "SESSION")
+	if err != nil {
+		log.Printf("Error retrieving session in checkout handler")
+	}
+	// Check if user is authenticated
+	if auth, ok := session.Values["authenticated"].(bool); !ok || !auth {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	//Retrieve OBP_USER_ID, TODO: return error if not
+	ID := session.Values["OBP_USER_ID"]
+
+	if ID == nil {
+		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
+		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
+	}
+
+	if r.Method != "POST" {
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Create stripe checkout session
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
 	params := &stripe.CheckoutSessionParams{
@@ -169,8 +516,10 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		},
 		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
 	}
+	// Pass OBP USER ID to stripe checkout session
+	params.AddMetadata("OBP_USER_ID", ID.(string))
 
-	s, err := session.New(params)
+	s, err := stripesession.New(params)
 	if err != nil {
 		writeJSON(w, nil, err)
 		return
@@ -179,12 +528,62 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCheckoutSession(w http.ResponseWriter, r *http.Request) {
+	//session, err := store.Get(r, "SESSION")
+	//if err != nil {
+	//log.Printf("Error retrieving session in checkout handler")
+	//}
 	if r.Method != "GET" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
+	type userInfo struct {
+		obpUserID        string
+		stripeCustomerID string
+		subscriptionID   string
+	}
+
 	sessionID := r.URL.Query().Get("sessionId")
-	s, err := session.Get(sessionID, nil)
+	s, err := stripesession.Get(sessionID, nil)
+
+	checkedOutUser := userInfo{
+		obpUserID:        s.Metadata["OBP_USER_ID"],
+		stripeCustomerID: s.Customer.ID,
+		subscriptionID:   s.Subscription.ID,
+	}
+
+	log.Printf("Checked out user data: %#v", checkedOutUser)
+
+	// Log in directly to OBP with stripe admin credentials
+	token, err := directLogin(os.Getenv("DIRECT_LOGIN_USERNAME"), os.Getenv("DIRECT_LOGIN_PASSWORD"), os.Getenv("DIRECT_LOGIN_CONSUMER_KEY"))
+	if err != nil {
+		log.Printf("Error getting stripe server to direct login to OBP API: %s", err)
+		// If server cannot log in, we should store checkedOutUser details for later when it can
+	}
+
+	// Add stripe customer ID and subscription ID to OBP User
+	endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", checkedOutUser.obpUserID)
+	customerIdJson, err := json.Marshal(
+		map[string]string{
+			"name":  "stripe_customer_ID",
+			"type":  "STRING",
+			"value": checkedOutUser.stripeCustomerID,
+		},
+	)
+	if err != nil {
+		log.Printf("Error creating JSON for OBP request: %s", err)
+	}
+	_, err = callOBP(endpointUrl, "POST", customerIdJson, token, true)
+	if err != nil {
+		log.Printf("Error sending subscription details to OBP API: %s", err)
+	}
+
+	id, err := getOBPUserAttribute("stripe_customer_ID", checkedOutUser.obpUserID, token)
+	if err != nil {
+		log.Printf("Error getting stripe customerID from OBP: %s", err)
+	}
+	fmt.Println(id)
+
 	writeJSON(w, s, err)
 }
 
@@ -193,57 +592,36 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	r.ParseForm()
-	sessionID := r.PostFormValue("sessionId")[0:]
 
-	// For demonstration purposes, we're using the Checkout session to retrieve the customer ID.
-	// Typically this is stored alongside the authenticated user in your database.
-	s, err := session.Get(sessionID, nil)
+	// Get session
+	session, err := store.Get(r, "SESSION")
 	if err != nil {
-		writeJSON(w, nil, err)
+		log.Printf("Error retrieving session in checkout handler")
+	}
+	// Check if user is authenticated
+	if auth, ok := session.Values["authenticated"].(bool); !ok || !auth {
+		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
+	}
+
+	// Retrieve stripe customer ID from OBP
+	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", session.Values["OBP_USER_ID"].(string), serverDirectLoginToken)
+	if err != nil {
+		log.Printf("Error getting stripe customer ID from OBP: %s", err)
 	}
 
 	// The URL to which the user is redirected when they are done managing
 	// billing in the portal.
 	returnURL := os.Getenv("DOMAIN")
 
+	// Create a new customer portal session
 	params := &stripe.BillingPortalSessionParams{
-		Customer:  stripe.String(s.Customer.ID),
+		Customer:  stripe.String(stripe_customer_ID),
 		ReturnURL: stripe.String(returnURL),
 	}
 	ps, _ := portalsession.New(params)
 
 	http.Redirect(w, r, ps.URL, http.StatusSeeOther)
-}
-
-func handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
-	}
-	b, err := ioutil.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		log.Printf("ioutil.ReadAll: %v", err)
-		return
-	}
-
-	event, err := webhook.ConstructEvent(b, r.Header.Get("Stripe-Signature"), os.Getenv("STRIPE_WEBHOOK_SECRET"))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		log.Printf("webhook.ConstructEvent: %v", err)
-		return
-	}
-
-	if event.Type == "invoice.paid" {
-		log.Println("Subscription Created, handle here...")
-	}
-
-	if event.Type != "checkout.session.completed" {
-		return
-	}
-
 }
 
 func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
@@ -256,6 +634,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Verify webhook signature
 	endpointSecret := os.Getenv("STRIPE_WEBHOOK_SECRET")
 	signatureHeader := req.Header.Get("Stripe-Signature")
 	event, err := webhook.ConstructEvent(payload, signatureHeader, endpointSecret)
@@ -265,15 +644,19 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	/*marshaled, err := json.MarshalIndent(event.Data.Object, "", "   ")
-	if err != nil {
-		log.Fatalf("marshaling error: %s", err)
-	}
-	fmt.Println(event.Type)
-	//fmt.Println(string(marshaled))*/
+	fmt.Printf("Event %s received\n", event.Type)
 
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
+	case "customer.created":
+		var customer stripe.Customer
+		err := json.Unmarshal(event.Data.Raw, &customer)
+		if err != nil {
+			log.Printf("Error parsing webhook JSON for event (%s): %s", event.Type, err)
+		}
+
+		fmt.Printf("Customer: %s\n", prettyStringJSON(customer))
+
 	case "customer.subscription.updated":
 		var subscription stripe.Subscription
 		err := json.Unmarshal(event.Data.Raw, &subscription)
@@ -283,18 +666,99 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	case "checkout.session.completed":
-		subscription_id := event.Data.Object["subscription"].(string)
+		// DEBUG Print the event in the logs
+		fmt.Printf("Data: %s\n", prettyStringJSON(event))
 
-		params := &stripe.SubscriptionParams{}
-		sub, err := subscription.Get(subscription_id, params)
+		// Unmarshal the stripe checkout session into go struct
+		var sessionData stripe.CheckoutSession
+		err := json.Unmarshal(event.Data.Raw, &sessionData)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error retrieving subscription: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		// Get everything we need from stripe to store in OBP
+		stripe_customer_ID := sessionData.Customer.ID
+		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
+		stripe_subscription_ID := sessionData.Subscription.ID
+
+		// Associate stripe customer ID with OBP
+		_, err = CreateNonPersonalUserAttribute(
+			OBPNonPersonalUserAttribute{
+				Name:  "STRIPE_CUSTOMER_ID",
+				Type:  "STRING",
+				Value: stripe_customer_ID,
+			},
+			obp_user_ID,
+			serverDirectLoginToken,
+		)
+		if err != nil {
+			log.Printf("Error assigning stripe customer: %s", err)
+		}
+
+		// Associate stripe subscription ID with OBP
+		_, err = CreateNonPersonalUserAttribute(
+			OBPNonPersonalUserAttribute{
+				Name:  "STRIPE_SUBSCRIPTION_ID",
+				Type:  "STRING",
+				Value: stripe_subscription_ID,
+			},
+			obp_user_ID,
+			serverDirectLoginToken,
+		)
+		if err != nil {
+			log.Printf("Error assigning stripe subscription ID: %s", err)
+		}
+
+		// DEBUG: Print user attributes for OBP user to make sure they have been set
+		attribs, err := getOBPUserAttribute("", obp_user_ID, serverDirectLoginToken)
+		if err != nil {
+			log.Printf("Error getting stripe customerID from OBP: %s", err)
+		}
+		fmt.Println(attribs)
+
+		// Retrieve subscription from stripe, to check if it is active
+		params := &stripe.SubscriptionParams{}
+		sub, err := subscription.Get(stripe_subscription_ID, params)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obp_user_ID, err)
 			return
 		}
 
 		if sub.Status == "active" {
-			fmt.Println("Subscription Checkout Completed for customer, handle here...")
+			// We can now provision the user with the CanCreateBank Role
+			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obp_user_ID)
+			entitlementJSON, err := json.Marshal(
+				map[string]string{
+					"bank_id":   "",
+					"role_name": "CanCreateBank",
+				},
+			)
+			if err != nil {
+				log.Printf("Error creating JSON for OBP request: %s", err)
+			}
+			_, err = callOBP(endpointUrl, "POST", entitlementJSON, serverDirectLoginToken, true)
+			if err != nil {
+				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
+			}
+
+			// Add a NonPersonalUserAttribute of "SUBSCRIPTION"
+			// For now we can call this "plan1", in future maybe different subscription plans will be added
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "SUBSCRIPTION",
+					Type:  "STRING",
+					Value: "plan1",
+				},
+				obp_user_ID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error setting subscription attribute: %s", err)
+			}
 		}
+
 	case "invoice.paid":
 		// The invoice.paid event can be used in conjucntion with the subscription status being "active" to give access to our product
 		// We therefore check if the customer has a subscription and if it is currently active
@@ -318,6 +782,15 @@ type errResp struct {
 	Error struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+func prettyStringJSON(data interface{}) string {
+	//Prints json in a nice format
+	marshaled, err := json.MarshalIndent(data, "", "   ")
+	if err != nil {
+		log.Fatalf("marshaling error: %s", err)
+	}
+	return string(marshaled)
 }
 
 func writeJSON(w http.ResponseWriter, v interface{}, err error) {
@@ -347,4 +820,146 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 		log.Printf("io.Copy: %v", err)
 		return
 	}
+}
+
+func callOBP(endpoint string, method string, body []byte, token string, directlogin bool) (responseBody []byte, err error) {
+	/*
+		Makes a call to OBP API given an endpoint, method, body, and authentication token
+		Returns json responseBody to unmarshal as needed or an error
+	*/
+
+	if token == "" {
+		err = fmt.Errorf("Error in call to OBP, Auth token empty!")
+	}
+	endpointString := os.Getenv("API_HOST") + endpoint
+
+	request, err := http.NewRequest(method, endpointString, bytes.NewBuffer(body))
+	if err != nil {
+		log.Printf("Error creating HTTP request to OBP: %s", err)
+		return nil, err
+	}
+
+	// Set direct login token in the header if it is set to true, if not default to Oauth
+	if directlogin {
+		request.Header = http.Header{
+			"Content-Type": {"application/json"},
+			"directlogin":  {fmt.Sprintf("token=%s", token)},
+		}
+	} else {
+		request.Header = http.Header{
+			"Content-Type":  {"application/json"},
+			"Authorization": {fmt.Sprintf("Bearer %s", token)},
+		}
+	}
+
+	// Send the request
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		log.Printf("Error sending request to OBP: %s\n", err)
+		return nil, err
+	}
+
+	// Read the response
+	responseBody, err = io.ReadAll(response.Body)
+	if err != nil {
+		log.Printf("Error reading response body: %s", err)
+		return nil, err
+	}
+
+	if response.StatusCode > 300 {
+		err := fmt.Errorf("OBP Returned an error: %s", string(responseBody))
+		return nil, err
+	}
+
+	return responseBody, nil
+}
+
+func getOBPUserAttribute(attributeName string, userID string, auth_token string) (attribute string, err error) {
+	/*
+		Gets the value of a named user attribute for the user with userID.
+		If no value is passed to attributeName, return a list of user attributes for the user.
+	*/
+	//Check if auth token has been passed
+	if auth_token == "" {
+		err = fmt.Errorf("auth token empty")
+		return "", err
+	}
+
+	//Call obp endpoint
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", userID)
+	jsonResponse, err := callOBP(endpoint, "GET", nil, auth_token, true)
+
+	var userData OBPUserData
+	// Unpack JSON response into golang
+	json_err := json.Unmarshal(jsonResponse, &userData)
+	if json_err != nil {
+		return "", err
+	}
+	if err != nil {
+		log.Printf("Error getting user attributes: %s", err)
+	}
+
+	// Iterate over user attributes to find the one with the given attributeName, assign its value to attributeValue
+	var attributeFound bool
+	attributes := userData.UserAttributes
+	for _, attribute := range attributes {
+		if attribute.Name == attributeName {
+			attributeFound = true
+			return attribute.Value, nil
+		}
+	}
+
+	if attributeName == "" || !attributeFound {
+		// Return formatted string of attributes
+		var formattedAttributes string
+		for _, attribute := range userData.UserAttributes {
+			formattedAttributes += fmt.Sprintf("[UserAttributeID: %s,\n Name: %s,\n Type: %s,\n Value: %s,\n Date: %s]\n",
+				attribute.UserAttributeID, attribute.Name, attribute.Type, attribute.Value, attribute.InsertDate)
+		}
+		if !attributeFound {
+			err = fmt.Errorf("error: attribute \"%s\" not found! Attributes currently set on this user: \n%s", attributeName, formattedAttributes)
+			return "", err
+		} else {
+			return formattedAttributes, nil
+		}
+	}
+
+	return "", nil
+}
+
+func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_user_ID string, auth_token string) (response []byte, err error) {
+	/*
+		Associates a non personal user attribute to an OBP user.
+		Checks first to see if an attribute hasn't already been set.
+	*/
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+
+	// Check if attribute does not already exist, return error if it does
+	response, err = callOBP(endpoint, "GET", nil, auth_token, true)
+	if err != nil {
+		return nil, err
+	}
+	var userData OBPUserData
+	json_err := json.Unmarshal(response, &userData)
+	if json_err != nil {
+		return nil, err
+	}
+	existingAttributes := userData.UserAttributes
+	for _, existingAttribute := range existingAttributes {
+		if attribute.Name == existingAttribute.Name {
+			return nil, fmt.Errorf("attribute \"%s\" already exists on this user: %s", attribute.Name, prettyStringJSON(existingAttribute))
+		}
+	}
+
+	attributeJSON, err := json.Marshal(attribute)
+
+	if err != nil {
+		return nil, fmt.Errorf("Error creating JSON for OBP request: %s", err)
+	}
+	response, err = callOBP(endpoint, "POST", attributeJSON, auth_token, true)
+	if err != nil {
+		return nil, fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
+	}
+
+	return response, nil
 }
