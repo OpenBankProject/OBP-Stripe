@@ -89,7 +89,7 @@ type OBPNonPersonalUserAttribute struct {
 func main() {
 
 	//Load environment variable
-	if err := godotenv.Load(); err != nil {
+	if err := godotenv.Load(".apisandboxenv"); err != nil {
 		log.Fatalf("godotenv.Load: %v", err)
 	}
 
