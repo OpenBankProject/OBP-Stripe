@@ -25,6 +25,17 @@ body {
     margin: 0 auto;
 }
 
+.subscribed {
+    background-color: aliceblue;
+    margin-top: 30px;
+    padding: 15px;
+    border-radius: 6px;
+}
+
+.heading-dark {
+    color: #252f2e;
+}
+
 .form-text {
     margin-top: 0.25rem;
     font-size: .875em;
