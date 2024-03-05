@@ -66,6 +66,13 @@ type OBPUserData struct {
 	UserAttributes []OBPNonPersonalUserAttribute `json:"user_attributes"`
 }
 
+type Entitlement struct {
+	EntitlementID string `json:"entitlement_id"`
+	RoleName      string `json:"role_name"`
+	BankID        string `json:"bank_id"`
+	UserID        string `json:"user_id"`
+}
+
 type HomePageInfo struct {
 	Authenticated         bool
 	IsSubscribed          bool
@@ -174,13 +181,10 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 
 		*/
 
-		_, err := getOBPUserAttribute("", OBP_USER_ID, serverDirectLoginToken)
-		log.Println(err)
-
 		// Check if user has an active subscription, set template data accordingly
 		sub, err := getOBPUserAttribute("SUBSCRIPTION", OBP_USER_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Printf("Warning: error checking if user has already subscribed: %s", err)
+			log.Printf("error getting subscription for home page: %s", err)
 		}
 
 		// If value of subscription attribute is not empty, display link to stripe customer portal
@@ -738,7 +742,36 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("error deleting customer subscription ID: %s", err)
 		}
-		// TODO remove CanCreateBank entitlement
+
+		//Remove CanCreateBank entitlement
+
+		entitlementsResponse := struct {
+			List []Entitlement `json:"list"`
+		}{}
+
+		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", cust.Metadata["OBP_USER_ID"]), "GET", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error gettting entitlements for user %s on OBP", cust.Metadata["OBP_USER_ID"])
+		}
+		err = json.Unmarshal(resp, &entitlementsResponse)
+		if err != nil {
+			log.Printf("Error unmarshalling json response from entitlements endpoint: %s", err)
+		}
+
+		var deleteID string
+		for _, entitlement := range entitlementsResponse.List {
+			if entitlement.RoleName == "CanCreateBank" {
+				deleteID = entitlement.EntitlementID
+				break
+			}
+		}
+
+		entitlementEndpointURL := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlement/%s", cust.Metadata["OBP_USER_ID"], deleteID)
+
+		_, err = callOBP(entitlementEndpointURL, "DELETE", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error deleting CanCreateBank entitlement for user on OBP: %s", err)
+		}
 
 	case "checkout.session.completed":
 		// Unmarshal the stripe checkout session into go struct
@@ -750,31 +783,36 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		fmt.Println(prettyStringJSON(sessionData))
-
 		// Get everything we need from stripe to store in OBP
 		stripe_customer_ID := sessionData.Customer.ID
 		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
 		stripe_subscription_ID := sessionData.Subscription.ID
 
-		// Associate stripe customer ID with OBP
-		_, err = CreateNonPersonalUserAttribute(
-			OBPNonPersonalUserAttribute{
-				Name:  "STRIPE_CUSTOMER_ID",
-				Type:  "STRING",
-				Value: stripe_customer_ID,
-			},
-			obp_user_ID,
-			serverDirectLoginToken,
-		)
+		// Check if user already has a stripe customer ID, if not Associate stripe customer ID with OBP
+		resp, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Printf("Error assigning stripe customer: %s", err)
+			log.Println(err)
+		}
+
+		if resp == "" {
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "STRIPE_CUSTOMER_ID",
+					Type:  "STRING",
+					Value: stripe_customer_ID,
+				},
+				obp_user_ID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error assigning stripe customer: %s", err)
+			}
 		}
 
 		// Associate OBP User ID with stripe customer (so we can use it in subsequent webhook events)
 		customerParams := &stripe.CustomerParams{}
 		customerParams.AddMetadata("OBP_USER_ID", obp_user_ID)
-		_, err := customer.Update(stripe_customer_ID, customerParams)
+		_, err = customer.Update(stripe_customer_ID, customerParams)
 		if err != nil {
 			log.Printf("Error sending OBP User ID to stripe customer: %s", err)
 		}
@@ -791,12 +829,6 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 		)
 		if err != nil {
 			log.Printf("Error assigning stripe subscription ID: %s", err)
-		}
-
-		// DEBUG: Print user attributes for OBP user to make sure they have been set
-		_, err = getOBPUserAttribute("", obp_user_ID, serverDirectLoginToken)
-		if err != nil {
-			log.Println(err)
 		}
 
 		// Retrieve subscription from stripe, to check if it is active
