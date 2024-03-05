@@ -33,6 +33,9 @@
             {{if .IsSubscribed}}
                 <div class="container-fluid subscribed">
                   <h1 class="heading-dark">You are currently subscribed to {{ .SubscriptionPlan}}</h1>
+                  {{if .SubscriptionCancelled}}
+                      <p>Your subscription is currently cancelled, it will end on {{ .BillingDate}}</p>
+                  {{end}}
                   <form action="/customer-portal" method="POST">
                     <button class="manage-subscription">Manage Subscription</button>
                   </form>
