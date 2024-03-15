@@ -110,6 +110,7 @@ func main() {
 	if err != nil {
 		log.Panicf("Could not obtain a server-side Direct Login Token: %s", err)
 	}
+	log.Printf("In main function: %s", serverDirectLoginToken)
 
 	// Create session cookie store
 	key := []byte(os.Getenv("SESSION_SECRET"))
@@ -338,18 +339,21 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Obtain USER ID from OBP as OAuth2-Authenticated User
-	userIDJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token.Extra("id_token").(string), false)
+	// Obtain OBP USER from OAuth2 provider
+	oauthUserJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token.Extra("id_token").(string), false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		log.Println(err)
 	}
 	var currentUserData OBPUserData
-	err = json.Unmarshal(userIDJSON, &currentUserData)
+	err = json.Unmarshal(oauthUserJSON, &currentUserData)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	// Use username to get OBP User ID from OBP provider
+	fmt.Printf("%#v", currentUserData)
 
 	session.Values["OBP_USER_ID"] = currentUserData.UserID
 
@@ -376,8 +380,6 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session.Values["OBP_USERNAME"] = currentUserData.Username
-
-	//log.Printf("session values after Oauth2: %#v", session.Values)
 
 	err = session.Save(r, w)
 	if err != nil {
@@ -552,19 +554,37 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	// Create stripe checkout session
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
-	params := &stripe.CheckoutSessionParams{
-		SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
-		CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
-		Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
-		Customer:   &stripe_customer_ID,
-		LineItems: []*stripe.CheckoutSessionLineItemParams{
-			{
-				Price:    stripe.String(priceId),
-				Quantity: stripe.Int64(1),
+
+	params := &stripe.CheckoutSessionParams{}
+	if stripe_customer_ID != "" {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			Customer:   &stripe_customer_ID,
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
 			},
-		},
-		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
+	} else {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
+			},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
 	}
+
 	// Pass OBP USER ID to stripe checkout session
 	params.AddMetadata("OBP_USER_ID", obp_user_ID.(string))
 
