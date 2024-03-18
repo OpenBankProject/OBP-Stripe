@@ -3,11 +3,9 @@ module github.com/stripe-samples/checkout-single-subscription
 go 1.14
 
 require (
-	github.com/google/go-cmp v0.5.9 // indirect
 	github.com/gorilla/sessions v1.2.2
 	github.com/joho/godotenv v1.5.1
-	github.com/stretchr/testify v1.8.1 // indirect
-	github.com/stripe/stripe-go/v73 v73.16.0
-	github.com/stripe/stripe-go/v76 v76.13.0
+	github.com/stripe/stripe-go/v76 v76.18.0
+	github.com/tawoe/obp-go-sdk v0.0.0-20240205150957-a334cac82d49 // indirect
 	golang.org/x/oauth2 v0.17.0
 )
