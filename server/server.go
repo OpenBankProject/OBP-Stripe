@@ -18,12 +18,14 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/joho/godotenv"
-	"github.com/stripe/stripe-go/v73"
-	portalsession "github.com/stripe/stripe-go/v73/billingportal/session"
-	stripesession "github.com/stripe/stripe-go/v73/checkout/session"
-	"github.com/stripe/stripe-go/v73/subscription"
+	"github.com/stripe/stripe-go/v76"
+	portalsession "github.com/stripe/stripe-go/v76/billingportal/session"
+	stripesession "github.com/stripe/stripe-go/v76/checkout/session"
+	"github.com/stripe/stripe-go/v76/customer"
+	"github.com/stripe/stripe-go/v76/subscription"
 	"github.com/stripe/stripe-go/v76/webhook"
 	"golang.org/x/oauth2"
+	//obp "github.com/tawoe/obp-go-sdk"
 )
 
 var (
@@ -64,11 +66,20 @@ type OBPUserData struct {
 	UserAttributes []OBPNonPersonalUserAttribute `json:"user_attributes"`
 }
 
+type Entitlement struct {
+	EntitlementID string `json:"entitlement_id"`
+	RoleName      string `json:"role_name"`
+	BankID        string `json:"bank_id"`
+	UserID        string `json:"user_id"`
+}
+
 type HomePageInfo struct {
-	Authenticated    bool
-	IsSubscribed     bool
-	OBPUserName      string
-	SubscriptionPlan string
+	Authenticated         bool
+	IsSubscribed          bool
+	OBPUserName           string
+	SubscriptionPlan      string
+	SubscriptionCancelled bool
+	BillingDate           string
 }
 
 type OBPNonPersonalUserAttribute struct {
@@ -99,6 +110,7 @@ func main() {
 	if err != nil {
 		log.Panicf("Could not obtain a server-side Direct Login Token: %s", err)
 	}
+	log.Printf("In main function: %s", serverDirectLoginToken)
 
 	// Create session cookie store
 	key := []byte(os.Getenv("SESSION_SECRET"))
@@ -153,9 +165,52 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 	// Get data from the session to create the template, these are set during log in
 	if session.Values["authenticated"] != nil {
 		data.Authenticated = session.Values["authenticated"].(bool)
-		if session.Values["is_subscribed"].(bool) {
+
+		// Retrieve OBP_USER_ID from sesion
+		OBP_USER_ID := session.Values["OBP_USER_ID"].(string)
+
+		/* DEBUG
+
+		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", session.Values["OBP_USER_ID"].(string), serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription: %s", err)
+		}
+		err = DeleteNonPersonalUserAttributeByName("STRIPE_SUBSCRIPTION_ID", session.Values["OBP_USER_ID"].(string), serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription: %s", err)
+		}
+
+		*/
+
+		// Check if user has an active subscription, set template data accordingly
+		sub, err := getOBPUserAttribute("SUBSCRIPTION", OBP_USER_ID, serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error getting subscription for home page: %s", err)
+		}
+
+		// If value of subscription attribute is not empty, display link to stripe customer portal
+		if sub != "" {
 			data.IsSubscribed = true
-			data.SubscriptionPlan = session.Values["OBP_SUBSCRIPTION_PLAN"].(string)
+			data.SubscriptionPlan = sub
+			// Check if subscription will be cancelled at the billing period (i.e. the user has cancelled their subscription)
+
+			stripe_subscription_ID, err := getOBPUserAttribute("STRIPE_SUBSCRIPTION_ID", OBP_USER_ID, serverDirectLoginToken)
+			if stripe_subscription_ID != "" && err == nil {
+				params := &stripe.SubscriptionParams{}
+				sub, err := subscription.Get(stripe_subscription_ID, params)
+				if err != nil {
+					log.Printf("error getting customer from stripe for home page: %s", err)
+				}
+				if sub.CancelAtPeriodEnd {
+					data.SubscriptionCancelled = true
+					billingPeriodUTC := time.Unix(sub.CurrentPeriodEnd, 0)
+					year, month, day := billingPeriodUTC.Date()
+					ordinalIndicator := getOrdinalIndicator(day)
+					data.BillingDate = fmt.Sprintf("%d%s %s %d", day, ordinalIndicator, month.String(), year)
+				}
+			}
+		} else {
+			data.IsSubscribed = false
 		}
 		data.OBPUserName = session.Values["OBP_USERNAME"].(string)
 	}
@@ -284,26 +339,29 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set authenticated status in the session, store the access token
-	if token.AccessToken != "" {
-		session.Values["authenticated"] = true
-		session.Values["Oauth2-AccessToken"] = token.Extra("id_token")
-	}
-
-	// Obtain USER ID from OBP as OAuth2-Authenticated User
-	userIDJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, session.Values["Oauth2-AccessToken"].(string), false)
+	// Obtain OBP USER from OAuth2 provider
+	oauthUserJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token.Extra("id_token").(string), false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		log.Println(err)
 	}
 	var currentUserData OBPUserData
-	err = json.Unmarshal(userIDJSON, &currentUserData)
+	err = json.Unmarshal(oauthUserJSON, &currentUserData)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
+	// Use username to get OBP User ID from OBP provider
+	fmt.Printf("%#v", currentUserData)
+
 	session.Values["OBP_USER_ID"] = currentUserData.UserID
+
+	// Once the OBP user ID is successfully obtained, set authenticated status in the session, store the access token
+	if token.AccessToken != "" && currentUserData.UserID != "" {
+		session.Values["authenticated"] = true
+		session.Values["Oauth2-AccessToken"] = token.Extra("id_token")
+	}
 
 	// Obtain other info on User from OBP using direct login and OBP-Stripe-user
 	//TODO: for whatever reason, we are not getting the user email from OBP, we should use this email to autofill the stripe billing page
@@ -321,21 +379,7 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if user has an active subscription, sore bool in session
-	sub, err := getOBPUserAttribute("SUBSCRIPTION", currentUserData.UserID, serverDirectLoginToken)
-	if err != nil {
-		log.Printf("Warning: error checking if user has already subscribed: %s", err)
-	}
-	if sub != "" {
-		session.Values["is_subscribed"] = true
-		session.Values["OBP_SUBSCRIPTION_PLAN"] = sub
-	} else {
-		session.Values["is_subscribed"] = false
-	}
-
 	session.Values["OBP_USERNAME"] = currentUserData.Username
-
-	//log.Printf("session values after Oauth2: %#v", session.Values)
 
 	err = session.Save(r, w)
 	if err != nil {
@@ -489,9 +533,9 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	//Retrieve OBP_USER_ID, TODO: return error if not
-	ID := session.Values["OBP_USER_ID"]
+	obp_user_ID := session.Values["OBP_USER_ID"]
 
-	if ID == nil {
+	if obp_user_ID == nil {
 		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
 		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
 	}
@@ -501,23 +545,48 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check if user is already a stripe customer for the checkout session params
+	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID.(string), serverDirectLoginToken)
+	if err != nil {
+		log.Printf("error getting stripe customer ID for OBP user %s, either they are a new customer or there was a problem with OBP: %s", err)
+	}
+
 	// Create stripe checkout session
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
-	params := &stripe.CheckoutSessionParams{
-		SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
-		CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
-		Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
-		LineItems: []*stripe.CheckoutSessionLineItemParams{
-			{
-				Price:    stripe.String(priceId),
-				Quantity: stripe.Int64(1),
+
+	params := &stripe.CheckoutSessionParams{}
+	if stripe_customer_ID != "" {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			Customer:   &stripe_customer_ID,
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
 			},
-		},
-		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
+	} else {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
+			},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
 	}
+
 	// Pass OBP USER ID to stripe checkout session
-	params.AddMetadata("OBP_USER_ID", ID.(string))
+	params.AddMetadata("OBP_USER_ID", obp_user_ID.(string))
 
 	s, err := stripesession.New(params)
 	if err != nil {
@@ -624,9 +693,9 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, ps.URL, http.StatusSeeOther)
 }
 
-func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
+func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 	const MaxBodyBytes = int64(65536)
-	bodyReader := http.MaxBytesReader(w, req.Body, MaxBodyBytes)
+	bodyReader := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	payload, err := ioutil.ReadAll(bodyReader)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading request body: %v\n", err)
@@ -636,7 +705,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 
 	// Verify webhook signature
 	endpointSecret := os.Getenv("STRIPE_WEBHOOK_SECRET")
-	signatureHeader := req.Header.Get("Stripe-Signature")
+	signatureHeader := r.Header.Get("Stripe-Signature")
 	event, err := webhook.ConstructEvent(payload, signatureHeader, endpointSecret)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "⚠️  Webhook signature verification failed. %v\n", err)
@@ -649,29 +718,85 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
 	case "customer.created":
-		var customer stripe.Customer
-		err := json.Unmarshal(event.Data.Raw, &customer)
-		if err != nil {
-			log.Printf("Error parsing webhook JSON for event (%s): %s", event.Type, err)
-		}
-
-		fmt.Printf("Customer: %s\n", prettyStringJSON(customer))
 
 	case "customer.subscription.updated":
-		var subscription stripe.Subscription
-		err := json.Unmarshal(event.Data.Raw, &subscription)
+		var sub stripe.Subscription
+		err := json.Unmarshal(event.Data.Raw, &sub)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-	case "checkout.session.completed":
-		// DEBUG Print the event in the logs
-		fmt.Printf("Data: %s\n", prettyStringJSON(event))
 
+		//params := &stripe.CustomerParams{}
+		//cust, err := customer.Get(sub.Customer.ID, params)
+		//if err != nil {
+		//	log.Printf("Error processing updated subscription: %s", err)
+		//}
+
+		//log.Printf("sub status for event: %s", sub.Status)
+
+		if sub.CancelAtPeriodEnd {
+
+		}
+	case "customer.subscription.deleted":
+		var sub stripe.Subscription
+		err := sub.UnmarshalJSON(event.Data.Raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		params := &stripe.CustomerParams{}
+		cust, err := customer.Get(sub.Customer.ID, params)
+		if err != nil {
+			log.Printf("Error processing deleted subscription: %s", err)
+		}
+
+		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", cust.Metadata["OBP_USER_ID"], serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription: %s", err)
+		}
+		err = DeleteNonPersonalUserAttributeByName("STRIPE_SUBSCRIPTION_ID", cust.Metadata["OBP_USER_ID"], serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription ID: %s", err)
+		}
+
+		//Remove CanCreateBank entitlement
+
+		entitlementsResponse := struct {
+			List []Entitlement `json:"list"`
+		}{}
+
+		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", cust.Metadata["OBP_USER_ID"]), "GET", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error gettting entitlements for user %s on OBP", cust.Metadata["OBP_USER_ID"])
+		}
+		err = json.Unmarshal(resp, &entitlementsResponse)
+		if err != nil {
+			log.Printf("Error unmarshalling json response from entitlements endpoint: %s", err)
+		}
+
+		var deleteID string
+		for _, entitlement := range entitlementsResponse.List {
+			if entitlement.RoleName == "CanCreateBank" {
+				deleteID = entitlement.EntitlementID
+				break
+			}
+		}
+
+		entitlementEndpointURL := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlement/%s", cust.Metadata["OBP_USER_ID"], deleteID)
+
+		_, err = callOBP(entitlementEndpointURL, "DELETE", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error deleting CanCreateBank entitlement for user on OBP: %s", err)
+		}
+
+	case "checkout.session.completed":
 		// Unmarshal the stripe checkout session into go struct
 		var sessionData stripe.CheckoutSession
-		err := json.Unmarshal(event.Data.Raw, &sessionData)
+		err = json.Unmarshal(event.Data.Raw, &sessionData)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -683,18 +808,33 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
 		stripe_subscription_ID := sessionData.Subscription.ID
 
-		// Associate stripe customer ID with OBP
-		_, err = CreateNonPersonalUserAttribute(
-			OBPNonPersonalUserAttribute{
-				Name:  "STRIPE_CUSTOMER_ID",
-				Type:  "STRING",
-				Value: stripe_customer_ID,
-			},
-			obp_user_ID,
-			serverDirectLoginToken,
-		)
+		// Check if user already has a stripe customer ID, if not Associate stripe customer ID with OBP
+		resp, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Printf("Error assigning stripe customer: %s", err)
+			log.Println(err)
+		}
+
+		if resp == "" {
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "STRIPE_CUSTOMER_ID",
+					Type:  "STRING",
+					Value: stripe_customer_ID,
+				},
+				obp_user_ID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error assigning stripe customer: %s", err)
+			}
+		}
+
+		// Associate OBP User ID with stripe customer (so we can use it in subsequent webhook events)
+		customerParams := &stripe.CustomerParams{}
+		customerParams.AddMetadata("OBP_USER_ID", obp_user_ID)
+		_, err = customer.Update(stripe_customer_ID, customerParams)
+		if err != nil {
+			log.Printf("Error sending OBP User ID to stripe customer: %s", err)
 		}
 
 		// Associate stripe subscription ID with OBP
@@ -710,13 +850,6 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			log.Printf("Error assigning stripe subscription ID: %s", err)
 		}
-
-		// DEBUG: Print user attributes for OBP user to make sure they have been set
-		attribs, err := getOBPUserAttribute("", obp_user_ID, serverDirectLoginToken)
-		if err != nil {
-			log.Printf("Error getting stripe customerID from OBP: %s", err)
-		}
-		fmt.Println(attribs)
 
 		// Retrieve subscription from stripe, to check if it is active
 		params := &stripe.SubscriptionParams{}
@@ -774,6 +907,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, req *http.Request) {
 		if sub.Status == "active" {
 			fmt.Println("Subscription Completed for customer, handle here...")
 		}
+
 	}
 
 }
@@ -822,6 +956,24 @@ func writeJSON(w http.ResponseWriter, v interface{}, err error) {
 	}
 }
 
+func getOrdinalIndicator(day int) string {
+	switch day % 10 {
+	case 1:
+		if day%100 != 11 {
+			return "st"
+		}
+	case 2:
+		if day%100 != 12 {
+			return "nd"
+		}
+	case 3:
+		if day%100 != 13 {
+			return "rd"
+		}
+	}
+	return "th"
+}
+
 func callOBP(endpoint string, method string, body []byte, token string, directlogin bool) (responseBody []byte, err error) {
 	/*
 		Makes a call to OBP API given an endpoint, method, body, and authentication token
@@ -829,7 +981,7 @@ func callOBP(endpoint string, method string, body []byte, token string, directlo
 	*/
 
 	if token == "" {
-		err = fmt.Errorf("Error in call to OBP, Auth token empty!")
+		return nil, fmt.Errorf("error in call to OBP, Auth token empty")
 	}
 	endpointString := os.Getenv("API_HOST") + endpoint
 
@@ -954,12 +1106,49 @@ func CreateNonPersonalUserAttribute(attribute OBPNonPersonalUserAttribute, obp_u
 	attributeJSON, err := json.Marshal(attribute)
 
 	if err != nil {
-		return nil, fmt.Errorf("Error creating JSON for OBP request: %s", err)
+		return nil, fmt.Errorf("error creating JSON for OBP request: %s", err)
 	}
 	response, err = callOBP(endpoint, "POST", attributeJSON, auth_token, true)
 	if err != nil {
-		return nil, fmt.Errorf("Error creating NonPersonalUserAttribute on OBP: %s", err)
+		return nil, fmt.Errorf("error creating NonPersonalUserAttribute on OBP: %s", err)
 	}
 
 	return response, nil
+}
+
+func DeleteNonPersonalUserAttributeByName(attribute_name string, obp_user_ID string, auth_token string) error {
+
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes", obp_user_ID)
+	resp, err := callOBP(endpoint, "GET", nil, auth_token, true)
+	if err != nil {
+		return err
+	}
+
+	var attributeResponse struct {
+		UserAttributes []OBPNonPersonalUserAttribute `json:"user_attributes"`
+	}
+
+	json_err := json.Unmarshal(resp, &attributeResponse)
+	if err != nil {
+		return json_err
+	}
+
+	var delete_attr_ID string
+	for i, attr := range attributeResponse.UserAttributes {
+		if attr.Name == attribute_name {
+			delete_attr_ID = attr.UserAttributeID
+		} else if i == len(attributeResponse.UserAttributes)-1 && delete_attr_ID == "" {
+			// If we loop through all the attributes and cannot find one with attribute_name
+			return fmt.Errorf("could not find attribute with name %s", attribute_name)
+		}
+	}
+
+	endpoint = fmt.Sprintf("/obp/v5.1.0/users/%s/non-personal/attributes/%s", obp_user_ID, delete_attr_ID)
+	_, err = callOBP(endpoint, "DELETE", nil, auth_token, true)
+	if err != nil {
+		return fmt.Errorf("error attribute %s with attribute ID %s", attribute_name, delete_attr_ID)
+	}
+
+	return nil
+
 }
