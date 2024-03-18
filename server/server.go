@@ -13,6 +13,7 @@ import (
 	"io/ioutil"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -339,43 +340,45 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Obtain USER ID from OBP as OAuth2-Authenticated User
-	userIDJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token.Extra("id_token").(string), false)
+	// This is hydra provider, we need to use the username to find the OBP provided user too
+	hydraProvidedUser, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, token.Extra("id_token").(string), false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		log.Println(err)
 	}
-	var currentUserData OBPUserData
-	err = json.Unmarshal(userIDJSON, &currentUserData)
+	var hydraCurrentUserData OBPUserData
+	err = json.Unmarshal(hydraProvidedUser, &hydraCurrentUserData)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	session.Values["OBP_USER_ID"] = currentUserData.UserID
+	// Get the OBP provided user via username
+	endpoint := fmt.Sprintf("/obp/v5.1.0/users/provider/%s/username/%s", url.QueryEscape(os.Getenv("API_HOST")), hydraCurrentUserData.Username)
+	obpProvidedUser, err := callOBP(endpoint, "GET", nil, serverDirectLoginToken, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Println(err)
+	}
+	var obpCurrentUserData OBPUserData
+	err = json.Unmarshal(obpProvidedUser, &obpCurrentUserData)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	// Once the OBP user ID is successfully obtained, set authenticated status in the session, store the access token
-	if token.AccessToken != "" && currentUserData.UserID != "" {
+	if token.AccessToken != "" && obpCurrentUserData.UserID != "" {
 		session.Values["authenticated"] = true
 		session.Values["Oauth2-AccessToken"] = token.Extra("id_token")
 	}
 
-	// Obtain other info on User from OBP using direct login and OBP-Stripe-user
-	//TODO: for whatever reason, we are not getting the user email from OBP, we should use this email to autofill the stripe billing page
-	userEndpointUrl := fmt.Sprintf("/obp/v5.0.0/users/user_id/%s", currentUserData.UserID)
-	userJSON, err := callOBP(userEndpointUrl, "GET", nil, serverDirectLoginToken, true)
-	if err != nil {
-		//TODO: this currently shows an error page to the end user, but the user should not be able to see the OBP error message
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+	// Set session values
+	session.Values["OBP_HYDRA_USER_ID"] = hydraCurrentUserData.UserID
 
-	err = json.Unmarshal(userJSON, &currentUserData)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	session.Values["OBP_USERNAME"] = currentUserData.Username
+	session.Values["OBP_USER_ID"] = obpCurrentUserData.UserID
+	session.Values["OBP_USERNAME"] = obpCurrentUserData.Username
+	session.Values["OBP_EMAIL"] = obpCurrentUserData.Email
 
 	//log.Printf("session values after Oauth2: %#v", session.Values)
 
@@ -530,10 +533,16 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	//Retrieve OBP_USER_ID, TODO: return error if not
-	obp_user_ID := session.Values["OBP_USER_ID"]
+	//Retrieve OBP_USER_ID
+	obpUserID := session.Values["OBP_USER_ID"]
+	if obpUserID == nil {
+		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
+		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
+	}
 
-	if obp_user_ID == nil {
+	// Retrieve OBP_HYDRA_USER_ID
+	obpHydraUserID := session.Values["OBP_HYDRA_USER_ID"]
+	if obpUserID == nil {
 		log.Printf("Error retrieving OBP_USER_ID from session: %s", err)
 		http.Error(w, "Checkout session failed.", http.StatusInternalServerError)
 	}
@@ -544,7 +553,7 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if user is already a stripe customer for the checkout session params
-	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID.(string), serverDirectLoginToken)
+	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obpUserID.(string), serverDirectLoginToken)
 	if err != nil {
 		log.Printf("error getting stripe customer ID for OBP user %s, either they are a new customer or there was a problem with OBP: %s", err)
 	}
@@ -552,21 +561,53 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	// Create stripe checkout session
 	r.ParseForm()
 	priceId := r.PostFormValue("priceId")
-	params := &stripe.CheckoutSessionParams{
-		SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
-		CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
-		Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
-		Customer:   &stripe_customer_ID,
-		LineItems: []*stripe.CheckoutSessionLineItemParams{
-			{
-				Price:    stripe.String(priceId),
-				Quantity: stripe.Int64(1),
+	params := &stripe.CheckoutSessionParams{}
+	if stripe_customer_ID != "" {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			Customer:   &stripe_customer_ID,
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
 			},
-		},
-		// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
+	} else if obpEmail := session.Values["OBP_EMAIL"].(string); obpEmail != "" {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL:    stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:     stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:          stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			CustomerEmail: &obpEmail,
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
+			},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
+	} else {
+		params = &stripe.CheckoutSessionParams{
+			SuccessURL: stripe.String(os.Getenv("DOMAIN") + "/success.html?session_id={CHECKOUT_SESSION_ID}"),
+			CancelURL:  stripe.String(os.Getenv("DOMAIN") + "/canceled.html"),
+			Mode:       stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+			LineItems: []*stripe.CheckoutSessionLineItemParams{
+				{
+					Price:    stripe.String(priceId),
+					Quantity: stripe.Int64(1),
+				},
+			},
+			// AutomaticTax: &stripe.CheckoutSessionAutomaticTaxParams{Enabled: stripe.Bool(true)},
+		}
 	}
+
 	// Pass OBP USER ID to stripe checkout session
-	params.AddMetadata("OBP_USER_ID", obp_user_ID.(string))
+	params.AddMetadata("OBP_USER_ID", obpUserID.(string))
+	params.AddMetadata("OBP_HYDRA_USER_ID", obpHydraUserID.(string))
 
 	s, err := stripesession.New(params)
 	if err != nil {
@@ -577,10 +618,7 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCheckoutSession(w http.ResponseWriter, r *http.Request) {
-	//session, err := store.Get(r, "SESSION")
-	//if err != nil {
-	//log.Printf("Error retrieving session in checkout handler")
-	//}
+
 	if r.Method != "GET" {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
@@ -728,11 +766,14 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Remove attributes from OBP users
 		params := &stripe.CustomerParams{}
 		cust, err := customer.Get(sub.Customer.ID, params)
 		if err != nil {
 			log.Printf("Error processing deleted subscription: %s", err)
 		}
+
+		fmt.Println(cust.Metadata["OBP_USER_ID"], cust.Metadata["OBP_HYDRA_USER_ID"])
 
 		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", cust.Metadata["OBP_USER_ID"], serverDirectLoginToken)
 		if err != nil {
@@ -742,13 +783,20 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("error deleting customer subscription ID: %s", err)
 		}
+		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", cust.Metadata["OBP_HYDRA_USER_ID"], serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription on OBP hydra user: %s", err)
+		}
+		err = DeleteNonPersonalUserAttributeByName("STRIPE_SUBSCRIPTION_ID", cust.Metadata["OBP_HYDRA_USER_ID"], serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error deleting customer subscription ID on OBP hydra user: %s", err)
+		}
 
 		//Remove CanCreateBank entitlement
 
 		entitlementsResponse := struct {
 			List []Entitlement `json:"list"`
 		}{}
-
 		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", cust.Metadata["OBP_USER_ID"]), "GET", nil, serverDirectLoginToken, true)
 		if err != nil {
 			log.Printf("Error gettting entitlements for user %s on OBP", cust.Metadata["OBP_USER_ID"])
@@ -773,6 +821,31 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Error deleting CanCreateBank entitlement for user on OBP: %s", err)
 		}
 
+		//Remove CanCreateBank entitlement for hydra user
+
+		resp, err = callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", cust.Metadata["OBP_HYDRA_USER_ID"]), "GET", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error gettting entitlements for hydra user %s on OBP", cust.Metadata["OBP_HYDRA_USER_ID"])
+		}
+		err = json.Unmarshal(resp, &entitlementsResponse)
+		if err != nil {
+			log.Printf("Error unmarshalling json response from entitlements endpoint: %s", err)
+		}
+
+		for _, entitlement := range entitlementsResponse.List {
+			if entitlement.RoleName == "CanCreateBank" {
+				deleteID = entitlement.EntitlementID
+				break
+			}
+		}
+
+		entitlementEndpointURL = fmt.Sprintf("/obp/v5.1.0/users/%s/entitlement/%s", cust.Metadata["OBP_HYDRA_USER_ID"], deleteID)
+
+		_, err = callOBP(entitlementEndpointURL, "DELETE", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("Error deleting CanCreateBank entitlement for hydra user on OBP: %s", err)
+		}
+
 	case "checkout.session.completed":
 		// Unmarshal the stripe checkout session into go struct
 		var sessionData stripe.CheckoutSession
@@ -785,11 +858,12 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 
 		// Get everything we need from stripe to store in OBP
 		stripe_customer_ID := sessionData.Customer.ID
-		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
+		obpUserID := sessionData.Metadata["OBP_USER_ID"]
+		obpHydraUserID := sessionData.Metadata["OBP_HYDRA_USER_ID"]
 		stripe_subscription_ID := sessionData.Subscription.ID
 
 		// Check if user already has a stripe customer ID, if not Associate stripe customer ID with OBP
-		resp, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
+		resp, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obpUserID, serverDirectLoginToken)
 		if err != nil {
 			log.Println(err)
 		}
@@ -801,17 +875,30 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 					Type:  "STRING",
 					Value: stripe_customer_ID,
 				},
-				obp_user_ID,
+				obpUserID,
 				serverDirectLoginToken,
 			)
 			if err != nil {
-				log.Printf("Error assigning stripe customer: %s", err)
+				log.Printf("Error assigning stripe customer ID to OBP user: %s", err)
+			}
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "STRIPE_CUSTOMER_ID",
+					Type:  "STRING",
+					Value: stripe_customer_ID,
+				},
+				obpHydraUserID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error assigning stripe customer ID to OBP hydra user: %s", err)
 			}
 		}
 
 		// Associate OBP User ID with stripe customer (so we can use it in subsequent webhook events)
 		customerParams := &stripe.CustomerParams{}
-		customerParams.AddMetadata("OBP_USER_ID", obp_user_ID)
+		customerParams.AddMetadata("OBP_USER_ID", obpUserID)
+		customerParams.AddMetadata("OBP_HYDRA_USER_ID", obpHydraUserID)
 		_, err = customer.Update(stripe_customer_ID, customerParams)
 		if err != nil {
 			log.Printf("Error sending OBP User ID to stripe customer: %s", err)
@@ -824,24 +911,36 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 				Type:  "STRING",
 				Value: stripe_subscription_ID,
 			},
-			obp_user_ID,
+			obpUserID,
 			serverDirectLoginToken,
 		)
 		if err != nil {
 			log.Printf("Error assigning stripe subscription ID: %s", err)
+		}
+		_, err = CreateNonPersonalUserAttribute(
+			OBPNonPersonalUserAttribute{
+				Name:  "STRIPE_SUBSCRIPTION_ID",
+				Type:  "STRING",
+				Value: stripe_subscription_ID,
+			},
+			obpHydraUserID,
+			serverDirectLoginToken,
+		)
+		if err != nil {
+			log.Printf("Error assigning stripe subscription ID for hydra user: %s", err)
 		}
 
 		// Retrieve subscription from stripe, to check if it is active
 		params := &stripe.SubscriptionParams{}
 		sub, err := subscription.Get(stripe_subscription_ID, params)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obp_user_ID, err)
+			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obpUserID, err)
 			return
 		}
 
 		if sub.Status == "active" {
 			// We can now provision the user with the CanCreateBank Role
-			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obp_user_ID)
+			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obpUserID)
 			entitlementJSON, err := json.Marshal(
 				map[string]string{
 					"bank_id":   "",
@@ -853,7 +952,23 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 			_, err = callOBP(endpointUrl, "POST", entitlementJSON, serverDirectLoginToken, true)
 			if err != nil {
-				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
+				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obpUserID, err)
+			}
+
+			// Do the same for hydra user
+			endpointUrl = fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obpHydraUserID)
+			entitlementJSON, err = json.Marshal(
+				map[string]string{
+					"bank_id":   "",
+					"role_name": "CanCreateBank",
+				},
+			)
+			if err != nil {
+				log.Printf("Error creating JSON for OBP request: %s", err)
+			}
+			_, err = callOBP(endpointUrl, "POST", entitlementJSON, serverDirectLoginToken, true)
+			if err != nil {
+				log.Printf("Error granting CanCreateBank entitlement for OBP hydra user %s: %s", obpHydraUserID, err)
 			}
 
 			// Add a NonPersonalUserAttribute of "SUBSCRIPTION"
@@ -864,11 +979,23 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 					Type:  "STRING",
 					Value: "plan1",
 				},
-				obp_user_ID,
+				obpUserID,
 				serverDirectLoginToken,
 			)
 			if err != nil {
 				log.Printf("Error setting subscription attribute: %s", err)
+			}
+			_, err = CreateNonPersonalUserAttribute(
+				OBPNonPersonalUserAttribute{
+					Name:  "SUBSCRIPTION",
+					Type:  "STRING",
+					Value: "plan1",
+				},
+				obpHydraUserID,
+				serverDirectLoginToken,
+			)
+			if err != nil {
+				log.Printf("Error setting subscription attribute for hydra user: %s", err)
 			}
 		}
 
