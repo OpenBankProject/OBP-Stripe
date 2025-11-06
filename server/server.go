@@ -35,7 +35,7 @@ var (
 			AuthURL:  "https://test-oauth2.openbankproject.com/hydra-public/oauth2/auth",
 			TokenURL: "https://test-oauth2.openbankproject.com/hydra-public/oauth2/token",
 		},
-		Scopes: []string{"ReadAccountsBasic", "ReadAccountsDetail"},
+		Scopes: []string{"openid", "ReadAccountsBasic", "ReadAccountsDetail"},
 	}
 )
 
