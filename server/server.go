@@ -22,6 +22,7 @@ import (
 	portalsession "github.com/stripe/stripe-go/v76/billingportal/session"
 	stripesession "github.com/stripe/stripe-go/v76/checkout/session"
 	"github.com/stripe/stripe-go/v76/customer"
+	"github.com/stripe/stripe-go/v76/price"
 	"github.com/stripe/stripe-go/v76/subscription"
 	"github.com/stripe/stripe-go/v76/webhook"
 	"golang.org/x/oauth2"
@@ -252,14 +253,51 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
+
+	// Fetch price details from Stripe
+	basicPriceID := os.Getenv("BASIC_PRICE_ID")
+	studentPriceID := os.Getenv("STUDENT_PRICE_ID")
+	proPriceID := os.Getenv("PRO_PRICE_ID")
+
+	// Helper function to get price amount and currency from Stripe
+	getPriceInfo := func(priceID string) (amount int64, currency string, err error) {
+		if priceID == "" {
+			return 0, "usd", nil
+		}
+		p, err := price.Get(priceID, nil)
+		if err != nil {
+			log.Printf("Error fetching price %s: %v", priceID, err)
+			return 0, "usd", err
+		}
+		return p.UnitAmount, string(p.Currency), nil
+	}
+
+	basicAmount, basicCurrency, _ := getPriceInfo(basicPriceID)
+	studentAmount, studentCurrency, _ := getPriceInfo(studentPriceID)
+	proAmount, proCurrency, _ := getPriceInfo(proPriceID)
+
 	writeJSON(w, struct {
-		PublishableKey string `json:"publishableKey"`
-		BasicPrice     string `json:"basicPrice"`
-		ProPrice       string `json:"proPrice"`
+		PublishableKey  string `json:"publishableKey"`
+		BasicPrice      string `json:"basicPrice"`
+		BasicAmount     int64  `json:"basicAmount"`
+		BasicCurrency   string `json:"basicCurrency"`
+		StudentPrice    string `json:"studentPrice"`
+		StudentAmount   int64  `json:"studentAmount"`
+		StudentCurrency string `json:"studentCurrency"`
+		ProPrice        string `json:"proPrice"`
+		ProAmount       int64  `json:"proAmount"`
+		ProCurrency     string `json:"proCurrency"`
 	}{
-		PublishableKey: os.Getenv("STRIPE_PUBLISHABLE_KEY"),
-		BasicPrice:     os.Getenv("BASIC_PRICE_ID"),
-		ProPrice:       os.Getenv("PRO_PRICE_ID"),
+		PublishableKey:  os.Getenv("STRIPE_PUBLISHABLE_KEY"),
+		BasicPrice:      basicPriceID,
+		BasicAmount:     basicAmount,
+		BasicCurrency:   basicCurrency,
+		StudentPrice:    studentPriceID,
+		StudentAmount:   studentAmount,
+		StudentCurrency: studentCurrency,
+		ProPrice:        proPriceID,
+		ProAmount:       proAmount,
+		ProCurrency:     proCurrency,
 	}, nil)
 }
 
