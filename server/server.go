@@ -83,6 +83,7 @@ type HomePageInfo struct {
 	BillingDate           string
 	StripeCustomerID      string
 	SubscriptionAttribute string
+	Entitlements          []Entitlement
 }
 
 type OBPNonPersonalUserAttribute struct {
@@ -197,6 +198,22 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 			data.StripeCustomerID = "None"
 		} else {
 			data.StripeCustomerID = stripeCustomerID
+		}
+
+		// Get user entitlements for display panel
+		entitlementsResponse := struct {
+			List []Entitlement `json:"list"`
+		}{}
+		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", OBP_USER_ID), "GET", nil, serverDirectLoginToken, true)
+		if err != nil {
+			log.Printf("error getting entitlements for home page: %s", err)
+		} else {
+			err = json.Unmarshal(resp, &entitlementsResponse)
+			if err != nil {
+				log.Printf("error unmarshalling entitlements for home page: %s", err)
+			} else {
+				data.Entitlements = entitlementsResponse.List
+			}
 		}
 
 		// Check if user has an active subscription, set template data accordingly
