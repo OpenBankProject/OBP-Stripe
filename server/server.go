@@ -113,6 +113,9 @@ func main() {
 	}
 	log.Printf("In main function: %s", serverDirectLoginToken)
 
+	// Validate that the obpstripe user has the required entitlements
+	validateOBPStripeUserEntitlements(serverDirectLoginToken)
+
 	// Create session cookie store
 	key := []byte(os.Getenv("SESSION_SECRET"))
 	store = sessions.NewCookieStore(key)
@@ -1189,4 +1192,76 @@ func DeleteNonPersonalUserAttributeByName(attribute_name string, obp_user_ID str
 
 	return nil
 
+}
+
+func validateOBPStripeUserEntitlements(auth_token string) {
+	/*
+		Validates that the obpstripe user has all the required entitlements to function properly.
+		Logs INFO for success and WARNING for missing entitlements.
+	*/
+
+	// Required roles for the obpstripe service account
+	requiredRoles := []string{
+		"CanCreateNonPersonalUserAttribute",
+		"CanDeleteNonPersonalUserAttribute",
+		"CanGetNonPersonalUserAttributes",
+		"CanCreateEntitlementAtAnyBank",
+		"CanDeleteEntitlementAtAnyBank",
+		"CanGetEntitlementsForAnyUserAtAnyBank",
+	}
+
+	// Get current user information to get user ID
+	currentUserJSON, err := callOBP("/obp/v5.0.0/users/current", "GET", nil, auth_token, true)
+	if err != nil {
+		log.Printf("WARNING: Could not validate obpstripe user entitlements - failed to get current user: %s", err)
+		return
+	}
+
+	var currentUser OBPUserData
+	err = json.Unmarshal(currentUserJSON, &currentUser)
+	if err != nil {
+		log.Printf("WARNING: Could not validate obpstripe user entitlements - failed to unmarshal user data: %s", err)
+		return
+	}
+
+	// Get entitlements for the current user (obpstripe)
+	entitlementsResponse := struct {
+		List []Entitlement `json:"list"`
+	}{}
+
+	resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", currentUser.UserID), "GET", nil, auth_token, true)
+	if err != nil {
+		log.Printf("WARNING: Could not validate obpstripe user entitlements - failed to get entitlements: %s", err)
+		return
+	}
+
+	err = json.Unmarshal(resp, &entitlementsResponse)
+	if err != nil {
+		log.Printf("WARNING: Could not validate obpstripe user entitlements - failed to unmarshal entitlements: %s", err)
+		return
+	}
+
+	// Create a map of existing roles for quick lookup
+	existingRoles := make(map[string]bool)
+	for _, entitlement := range entitlementsResponse.List {
+		existingRoles[entitlement.RoleName] = true
+	}
+
+	// Check each required role
+	var missingRoles []string
+	for _, requiredRole := range requiredRoles {
+		if existingRoles[requiredRole] {
+			log.Printf("INFO: obpstripe user has required entitlement: %s", requiredRole)
+		} else {
+			log.Printf("WARNING: obpstripe user is missing required entitlement: %s", requiredRole)
+			missingRoles = append(missingRoles, requiredRole)
+		}
+	}
+
+	// Summary log
+	if len(missingRoles) == 0 {
+		log.Printf("INFO: obpstripe user validation successful - all required entitlements present")
+	} else {
+		log.Printf("WARNING: obpstripe user is missing %d required entitlement(s). The application may not function correctly.", len(missingRoles))
+	}
 }
