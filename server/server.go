@@ -776,7 +776,7 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 	bodyReader := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	payload, err := ioutil.ReadAll(bodyReader)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading request body: %v\n", err)
+		log.Printf("ERROR: Webhook - Error reading request body: %v", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -786,74 +786,99 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 	signatureHeader := r.Header.Get("Stripe-Signature")
 	event, err := webhook.ConstructEvent(payload, signatureHeader, endpointSecret)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "⚠️  Webhook signature verification failed. %v\n", err)
+		log.Printf("ERROR: Webhook - Signature verification failed: %v", err)
 		w.WriteHeader(http.StatusBadRequest) // Return a 400 error on a bad signature
 		return
 	}
 
-	fmt.Printf("Event %s received\n", event.Type)
+	log.Printf("INFO: Webhook received - Event Type: %s, Event ID: %s", event.Type, event.ID)
 
 	// Listens for incoming webhook events, decide what to do based on the event type.
 	switch event.Type {
 	case "customer.created":
+		var cust stripe.Customer
+		err := json.Unmarshal(event.Data.Raw, &cust)
+		if err != nil {
+			log.Printf("ERROR: Webhook - customer.created - Error parsing JSON: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		log.Printf("INFO: Webhook - customer.created - Stripe Customer created: %s", cust.ID)
 
 	case "customer.subscription.updated":
-		var sub stripe.Subscription
-		err := json.Unmarshal(event.Data.Raw, &sub)
+		var stripeSubscription stripe.Subscription
+		err := json.Unmarshal(event.Data.Raw, &stripeSubscription)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			log.Printf("ERROR: Webhook - customer.subscription.updated - Error parsing JSON: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
-		//params := &stripe.CustomerParams{}
-		//cust, err := customer.Get(sub.Customer.ID, params)
-		//if err != nil {
-		//	log.Printf("Error processing updated subscription: %s", err)
-		//}
-
-		//log.Printf("sub status for event: %s", sub.Status)
-
-		if sub.CancelAtPeriodEnd {
-
-		}
-	case "customer.subscription.deleted":
-		var sub stripe.Subscription
-		err := sub.UnmarshalJSON(event.Data.Raw)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
+		log.Printf("INFO: Webhook - customer.subscription.updated - Subscription: %s, Customer: %s, Status: %s, CancelAtPeriodEnd: %v",
+			stripeSubscription.ID, stripeSubscription.Customer.ID, stripeSubscription.Status, stripeSubscription.CancelAtPeriodEnd)
 
 		params := &stripe.CustomerParams{}
-		cust, err := customer.Get(sub.Customer.ID, params)
+		cust, err := customer.Get(stripeSubscription.Customer.ID, params)
 		if err != nil {
-			log.Printf("Error processing deleted subscription: %s", err)
+			log.Printf("ERROR: Webhook - customer.subscription.updated - Error getting customer %s: %v", stripeSubscription.Customer.ID, err)
+		} else if cust.Metadata["OBP_USER_ID"] != "" {
+			log.Printf("INFO: Webhook - customer.subscription.updated - OBP User: %s", cust.Metadata["OBP_USER_ID"])
 		}
 
-		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", cust.Metadata["OBP_USER_ID"], serverDirectLoginToken)
-		if err != nil {
-			log.Printf("error deleting customer subscription: %s", err)
+		if stripeSubscription.CancelAtPeriodEnd {
+			log.Printf("INFO: Webhook - customer.subscription.updated - Subscription %s will be cancelled at period end", stripeSubscription.ID)
 		}
-		err = DeleteNonPersonalUserAttributeByName("STRIPE_SUBSCRIPTION_ID", cust.Metadata["OBP_USER_ID"], serverDirectLoginToken)
+	case "customer.subscription.deleted":
+		var stripeSubscription stripe.Subscription
+		err := stripeSubscription.UnmarshalJSON(event.Data.Raw)
 		if err != nil {
-			log.Printf("error deleting customer subscription ID: %s", err)
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error parsing JSON: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 
-		//Remove CanCreateBank entitlement
+		log.Printf("INFO: Webhook - customer.subscription.deleted - Processing deletion for Subscription: %s, Customer: %s",
+			stripeSubscription.ID, stripeSubscription.Customer.ID)
+
+		params := &stripe.CustomerParams{}
+		cust, err := customer.Get(stripeSubscription.Customer.ID, params)
+		if err != nil {
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error getting customer %s: %v", stripeSubscription.Customer.ID, err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		obpUserID := cust.Metadata["OBP_USER_ID"]
+		log.Printf("INFO: Webhook - customer.subscription.deleted - OBP User: %s", obpUserID)
+
+		err = DeleteNonPersonalUserAttributeByName("SUBSCRIPTION", obpUserID, serverDirectLoginToken)
+		if err != nil {
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error deleting SUBSCRIPTION attribute for user %s: %v", obpUserID, err)
+		} else {
+			log.Printf("INFO: Webhook - customer.subscription.deleted - Successfully deleted SUBSCRIPTION attribute for user %s", obpUserID)
+		}
+
+		err = DeleteNonPersonalUserAttributeByName("STRIPE_SUBSCRIPTION_ID", obpUserID, serverDirectLoginToken)
+		if err != nil {
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error deleting STRIPE_SUBSCRIPTION_ID attribute for user %s: %v", obpUserID, err)
+		} else {
+			log.Printf("INFO: Webhook - customer.subscription.deleted - Successfully deleted STRIPE_SUBSCRIPTION_ID attribute for user %s", obpUserID)
+		}
+
+		// Remove CanCreateBank entitlement
+		log.Printf("INFO: Webhook - customer.subscription.deleted - Removing CanCreateBank entitlement for user %s", obpUserID)
 
 		entitlementsResponse := struct {
 			List []Entitlement `json:"list"`
 		}{}
 
-		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", cust.Metadata["OBP_USER_ID"]), "GET", nil, serverDirectLoginToken, true)
+		resp, err := callOBP(fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obpUserID), "GET", nil, serverDirectLoginToken, true)
 		if err != nil {
-			log.Printf("Error gettting entitlements for user %s on OBP", cust.Metadata["OBP_USER_ID"])
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error getting entitlements for user %s: %v", obpUserID, err)
 		}
 		err = json.Unmarshal(resp, &entitlementsResponse)
 		if err != nil {
-			log.Printf("Error unmarshalling json response from entitlements endpoint: %s", err)
+			log.Printf("ERROR: Webhook - customer.subscription.deleted - Error unmarshalling entitlements response for user %s: %v", obpUserID, err)
 		}
 
 		var deleteID string
@@ -864,19 +889,27 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		entitlementEndpointURL := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlement/%s", cust.Metadata["OBP_USER_ID"], deleteID)
+		if deleteID == "" {
+			log.Printf("WARNING: Webhook - customer.subscription.deleted - CanCreateBank entitlement not found for user %s", obpUserID)
+		} else {
+			entitlementEndpointURL := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlement/%s", obpUserID, deleteID)
 
-		_, err = callOBP(entitlementEndpointURL, "DELETE", nil, serverDirectLoginToken, true)
-		if err != nil {
-			log.Printf("Error deleting CanCreateBank entitlement for user on OBP: %s", err)
+			_, err = callOBP(entitlementEndpointURL, "DELETE", nil, serverDirectLoginToken, true)
+			if err != nil {
+				log.Printf("ERROR: Webhook - customer.subscription.deleted - Error deleting CanCreateBank entitlement %s for user %s: %v", deleteID, obpUserID, err)
+			} else {
+				log.Printf("INFO: Webhook - customer.subscription.deleted - Successfully deleted CanCreateBank entitlement for user %s", obpUserID)
+			}
 		}
+
+		log.Printf("INFO: Webhook - customer.subscription.deleted - Completed processing for user %s", obpUserID)
 
 	case "checkout.session.completed":
 		// Unmarshal the stripe checkout session into go struct
 		var sessionData stripe.CheckoutSession
 		err = json.Unmarshal(event.Data.Raw, &sessionData)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error parsing webhook JSON: %v\n", err)
+			log.Printf("ERROR: Webhook - checkout.session.completed - Error parsing JSON: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -886,13 +919,17 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 		obp_user_ID := sessionData.Metadata["OBP_USER_ID"]
 		stripe_subscription_ID := sessionData.Subscription.ID
 
+		log.Printf("INFO: Webhook - checkout.session.completed - Processing checkout for OBP User: %s, Stripe Customer: %s, Subscription: %s",
+			obp_user_ID, stripe_customer_ID, stripe_subscription_ID)
+
 		// Check if user already has a stripe customer ID, if not Associate stripe customer ID with OBP
 		resp, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Println(err)
+			log.Printf("WARNING: Webhook - checkout.session.completed - Error checking existing STRIPE_CUSTOMER_ID for user %s: %v", obp_user_ID, err)
 		}
 
 		if resp == "" {
+			log.Printf("INFO: Webhook - checkout.session.completed - Creating STRIPE_CUSTOMER_ID attribute for user %s", obp_user_ID)
 			_, err = CreateNonPersonalUserAttribute(
 				OBPNonPersonalUserAttribute{
 					Name:  "STRIPE_CUSTOMER_ID",
@@ -903,19 +940,27 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 				serverDirectLoginToken,
 			)
 			if err != nil {
-				log.Printf("Error assigning stripe customer: %s", err)
+				log.Printf("ERROR: Webhook - checkout.session.completed - Error creating STRIPE_CUSTOMER_ID attribute for user %s: %v", obp_user_ID, err)
+			} else {
+				log.Printf("INFO: Webhook - checkout.session.completed - Successfully created STRIPE_CUSTOMER_ID attribute for user %s with value %s", obp_user_ID, stripe_customer_ID)
 			}
+		} else {
+			log.Printf("INFO: Webhook - checkout.session.completed - User %s already has STRIPE_CUSTOMER_ID: %s", obp_user_ID, resp)
 		}
 
 		// Associate OBP User ID with stripe customer (so we can use it in subsequent webhook events)
+		log.Printf("INFO: Webhook - checkout.session.completed - Linking OBP User %s to Stripe Customer %s", obp_user_ID, stripe_customer_ID)
 		customerParams := &stripe.CustomerParams{}
 		customerParams.AddMetadata("OBP_USER_ID", obp_user_ID)
 		_, err = customer.Update(stripe_customer_ID, customerParams)
 		if err != nil {
-			log.Printf("Error sending OBP User ID to stripe customer: %s", err)
+			log.Printf("ERROR: Webhook - checkout.session.completed - Error linking OBP User %s to Stripe Customer %s: %v", obp_user_ID, stripe_customer_ID, err)
+		} else {
+			log.Printf("INFO: Webhook - checkout.session.completed - Successfully linked OBP User %s to Stripe Customer %s", obp_user_ID, stripe_customer_ID)
 		}
 
 		// Associate stripe subscription ID with OBP
+		log.Printf("INFO: Webhook - checkout.session.completed - Creating STRIPE_SUBSCRIPTION_ID attribute for user %s", obp_user_ID)
 		_, err = CreateNonPersonalUserAttribute(
 			OBPNonPersonalUserAttribute{
 				Name:  "STRIPE_SUBSCRIPTION_ID",
@@ -926,19 +971,25 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 			serverDirectLoginToken,
 		)
 		if err != nil {
-			log.Printf("Error assigning stripe subscription ID: %s", err)
+			log.Printf("ERROR: Webhook - checkout.session.completed - Error creating STRIPE_SUBSCRIPTION_ID attribute for user %s: %v", obp_user_ID, err)
+		} else {
+			log.Printf("INFO: Webhook - checkout.session.completed - Successfully created STRIPE_SUBSCRIPTION_ID attribute for user %s with value %s", obp_user_ID, stripe_subscription_ID)
 		}
 
 		// Retrieve subscription from stripe, to check if it is active
 		params := &stripe.SubscriptionParams{}
-		sub, err := subscription.Get(stripe_subscription_ID, params)
+		stripeSubscription, err := subscription.Get(stripe_subscription_ID, params)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error retrieving subscription for OBP user %s: %v\n", obp_user_ID, err)
+			log.Printf("ERROR: Webhook - checkout.session.completed - Error retrieving subscription %s for user %s: %v", stripe_subscription_ID, obp_user_ID, err)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 
-		if sub.Status == "active" {
+		log.Printf("INFO: Webhook - checkout.session.completed - Subscription %s status: %s", stripe_subscription_ID, stripeSubscription.Status)
+
+		if stripeSubscription.Status == "active" {
 			// We can now provision the user with the CanCreateBank Role
+			log.Printf("INFO: Webhook - checkout.session.completed - Granting CanCreateBank entitlement to user %s", obp_user_ID)
 			endpointUrl := fmt.Sprintf("/obp/v5.1.0/users/%s/entitlements", obp_user_ID)
 			entitlementJSON, err := json.Marshal(
 				map[string]string{
@@ -947,15 +998,18 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 				},
 			)
 			if err != nil {
-				log.Printf("Error creating JSON for OBP request: %s", err)
+				log.Printf("ERROR: Webhook - checkout.session.completed - Error creating entitlement JSON for user %s: %v", obp_user_ID, err)
 			}
 			_, err = callOBP(endpointUrl, "POST", entitlementJSON, serverDirectLoginToken, true)
 			if err != nil {
-				log.Printf("Error granting CanCreateBank entitlement for OBP user %s: %s", obp_user_ID, err)
+				log.Printf("ERROR: Webhook - checkout.session.completed - Error granting CanCreateBank entitlement to user %s: %v", obp_user_ID, err)
+			} else {
+				log.Printf("INFO: Webhook - checkout.session.completed - Successfully granted CanCreateBank entitlement to user %s", obp_user_ID)
 			}
 
 			// Add a NonPersonalUserAttribute of "SUBSCRIPTION"
 			// For now we can call this "plan1", in future maybe different subscription plans will be added
+			log.Printf("INFO: Webhook - checkout.session.completed - Creating SUBSCRIPTION attribute for user %s", obp_user_ID)
 			_, err = CreateNonPersonalUserAttribute(
 				OBPNonPersonalUserAttribute{
 					Name:  "SUBSCRIPTION",
@@ -966,28 +1020,43 @@ func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
 				serverDirectLoginToken,
 			)
 			if err != nil {
-				log.Printf("Error setting subscription attribute: %s", err)
+				log.Printf("ERROR: Webhook - checkout.session.completed - Error creating SUBSCRIPTION attribute for user %s: %v", obp_user_ID, err)
+			} else {
+				log.Printf("INFO: Webhook - checkout.session.completed - Successfully created SUBSCRIPTION attribute for user %s with value: plan1", obp_user_ID)
 			}
+
+			log.Printf("INFO: Webhook - checkout.session.completed - Successfully completed processing for user %s", obp_user_ID)
+		} else {
+			log.Printf("WARNING: Webhook - checkout.session.completed - Subscription %s is not active (status: %s), skipping entitlement grant for user %s", stripe_subscription_ID, stripeSubscription.Status, obp_user_ID)
 		}
 
 	case "invoice.paid":
 		// The invoice.paid event can be used in conjucntion with the subscription status being "active" to give access to our product
 		// We therefore check if the customer has a subscription and if it is currently active
 		subscription_id := event.Data.Object["subscription"].(string)
+		customer_id := event.Data.Object["customer"].(string)
+
+		log.Printf("INFO: Webhook - invoice.paid - Processing invoice for Customer: %s, Subscription: %s", customer_id, subscription_id)
 
 		params := &stripe.SubscriptionParams{}
-		sub, err := subscription.Get(subscription_id, params)
+		stripeSubscription, err := subscription.Get(subscription_id, params)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error retrieving subscription: %v\n", err)
+			log.Printf("ERROR: Webhook - invoice.paid - Error retrieving subscription %s: %v", subscription_id, err)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 
-		if sub.Status == "active" {
-			fmt.Println("Subscription Completed for customer, handle here...")
+		log.Printf("INFO: Webhook - invoice.paid - Subscription %s status: %s", subscription_id, stripeSubscription.Status)
+
+		if stripeSubscription.Status == "active" {
+			log.Printf("INFO: Webhook - invoice.paid - Subscription %s is active for customer %s", subscription_id, customer_id)
 		}
 
+	default:
+		log.Printf("WARNING: Webhook - Unhandled event type: %s", event.Type)
 	}
 
+	log.Printf("INFO: Webhook - Successfully processed event %s (type: %s)", event.ID, event.Type)
 }
 
 type errResp struct {
