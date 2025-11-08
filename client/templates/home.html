@@ -13,24 +13,25 @@
     <link rel="stylesheet" href="/static/css/normalize.css" />
     <link rel="stylesheet" href="/static/css/global.css" />
     <style>
+      .sr-header {
+        position: relative;
+      }
       .attribute-panel {
-        position: fixed;
+        position: absolute;
         top: 20px;
         right: 20px;
-        background-color: rgba(255, 255, 255, 0.95);
-        border: 1px solid #ddd;
+        background-color: rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.3);
         border-radius: 8px;
         padding: 15px;
-        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
-        min-width: 300px;
-        z-index: 1000;
+        max-width: 300px;
       }
       .attribute-panel h3 {
         margin-top: 0;
         margin-bottom: 15px;
         font-size: 16px;
-        color: #333;
-        border-bottom: 2px solid #635bff;
+        color: white;
+        border-bottom: 2px solid rgba(255, 255, 255, 0.3);
         padding-bottom: 8px;
       }
       .attribute-item {
@@ -38,13 +39,13 @@
       }
       .attribute-label {
         font-weight: bold;
-        color: #555;
+        color: rgba(255, 255, 255, 0.8);
         font-size: 12px;
         text-transform: uppercase;
         letter-spacing: 0.5px;
       }
       .attribute-value {
-        color: #333;
+        color: white;
         font-size: 14px;
         margin-top: 4px;
         word-break: break-all;
@@ -66,8 +67,7 @@
               src="/static/img/OBP_full_web.png"
               width="300"/>
           </div>
-        </header>
-        {{if .Authenticated}}
+          {{if .Authenticated}}
             <!-- Attribute Panel -->
             <div class="attribute-panel">
               <h3>User Attributes</h3>
@@ -80,8 +80,11 @@
                 <div class="attribute-value">{{ .SubscriptionAttribute }}</div>
               </div>
             </div>
-
+          {{end}}
+        </header>
+        {{if .Authenticated}}
             <span><p class="username-display" style="color:white">Logged in as {{ .OBPUserName}}</p></span><span><a href="/logout"><button class="login">Logout</button></a></span>
+
             {{if .IsSubscribed}}
                 <div class="container-fluid subscribed">
                   <h1 class="heading-dark">You are currently subscribed to {{ .SubscriptionPlan}}</h1>
