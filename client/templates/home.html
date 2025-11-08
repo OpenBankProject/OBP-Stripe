@@ -12,6 +12,45 @@
     <link rel="stylesheet" href="/static/css/base.css" />
     <link rel="stylesheet" href="/static/css/normalize.css" />
     <link rel="stylesheet" href="/static/css/global.css" />
+    <style>
+      .attribute-panel {
+        position: fixed;
+        top: 20px;
+        right: 20px;
+        background-color: rgba(255, 255, 255, 0.95);
+        border: 1px solid #ddd;
+        border-radius: 8px;
+        padding: 15px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+        min-width: 300px;
+        z-index: 1000;
+      }
+      .attribute-panel h3 {
+        margin-top: 0;
+        margin-bottom: 15px;
+        font-size: 16px;
+        color: #333;
+        border-bottom: 2px solid #635bff;
+        padding-bottom: 8px;
+      }
+      .attribute-item {
+        margin-bottom: 12px;
+      }
+      .attribute-label {
+        font-weight: bold;
+        color: #555;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+      }
+      .attribute-value {
+        color: #333;
+        font-size: 14px;
+        margin-top: 4px;
+        word-break: break-all;
+        font-family: monospace;
+      }
+    </style>
     <!-- Load Stripe.js on your website. -->
     <script src="https://js.stripe.com/v3/"></script>
     <script src="/static/js/script.js" defer></script>
@@ -29,6 +68,19 @@
           </div>
         </header>
         {{if .Authenticated}}
+            <!-- Attribute Panel -->
+            <div class="attribute-panel">
+              <h3>User Attributes</h3>
+              <div class="attribute-item">
+                <div class="attribute-label">Stripe Customer ID</div>
+                <div class="attribute-value">{{ .StripeCustomerID }}</div>
+              </div>
+              <div class="attribute-item">
+                <div class="attribute-label">Subscription</div>
+                <div class="attribute-value">{{ .SubscriptionAttribute }}</div>
+              </div>
+            </div>
+
             <span><p class="username-display" style="color:white">Logged in as {{ .OBPUserName}}</p></span><span><a href="/logout"><button class="login">Logout</button></a></span>
             {{if .IsSubscribed}}
                 <div class="container-fluid subscribed">

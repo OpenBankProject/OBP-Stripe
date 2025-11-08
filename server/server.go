@@ -81,6 +81,8 @@ type HomePageInfo struct {
 	SubscriptionPlan      string
 	SubscriptionCancelled bool
 	BillingDate           string
+	StripeCustomerID      string
+	SubscriptionAttribute string
 }
 
 type OBPNonPersonalUserAttribute struct {
@@ -186,28 +188,46 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 
 		*/
 
+		// Get STRIPE_CUSTOMER_ID attribute for display panel
+		stripeCustomerID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", OBP_USER_ID, serverDirectLoginToken)
+		if err != nil {
+			log.Printf("error getting stripe customer ID for home page: %s", err)
+		}
+		if stripeCustomerID == "" {
+			data.StripeCustomerID = "None"
+		} else {
+			data.StripeCustomerID = stripeCustomerID
+		}
+
 		// Check if user has an active subscription, set template data accordingly
-		sub, err := getOBPUserAttribute("SUBSCRIPTION", OBP_USER_ID, serverDirectLoginToken)
+		subscriptionAttribute, err := getOBPUserAttribute("SUBSCRIPTION", OBP_USER_ID, serverDirectLoginToken)
 		if err != nil {
 			log.Printf("error getting subscription for home page: %s", err)
 		}
 
+		// Set subscription attribute for display panel
+		if subscriptionAttribute == "" {
+			data.SubscriptionAttribute = "None"
+		} else {
+			data.SubscriptionAttribute = subscriptionAttribute
+		}
+
 		// If value of subscription attribute is not empty, display link to stripe customer portal
-		if sub != "" {
+		if subscriptionAttribute != "" {
 			data.IsSubscribed = true
-			data.SubscriptionPlan = sub
+			data.SubscriptionPlan = subscriptionAttribute
 			// Check if subscription will be cancelled at the billing period (i.e. the user has cancelled their subscription)
 
 			stripe_subscription_ID, err := getOBPUserAttribute("STRIPE_SUBSCRIPTION_ID", OBP_USER_ID, serverDirectLoginToken)
 			if stripe_subscription_ID != "" && err == nil {
 				params := &stripe.SubscriptionParams{}
-				sub, err := subscription.Get(stripe_subscription_ID, params)
+				stripeSubscription, err := subscription.Get(stripe_subscription_ID, params)
 				if err != nil {
 					log.Printf("error getting customer from stripe for home page: %s", err)
 				}
-				if sub.CancelAtPeriodEnd {
+				if stripeSubscription.CancelAtPeriodEnd {
 					data.SubscriptionCancelled = true
-					billingPeriodUTC := time.Unix(sub.CurrentPeriodEnd, 0)
+					billingPeriodUTC := time.Unix(stripeSubscription.CurrentPeriodEnd, 0)
 					year, month, day := billingPeriodUTC.Date()
 					ordinalIndicator := getOrdinalIndicator(day)
 					data.BillingDate = fmt.Sprintf("%d%s %s %d", day, ordinalIndicator, month.String(), year)
