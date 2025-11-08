@@ -772,6 +772,8 @@ func handleCustomerPortal(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSubscriptionsWebhook(w http.ResponseWriter, r *http.Request) {
+	log.Printf("INFO: Webhook endpoint called - Method: %s, RemoteAddr: %s", r.Method, r.RemoteAddr)
+
 	const MaxBodyBytes = int64(65536)
 	bodyReader := http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	payload, err := ioutil.ReadAll(bodyReader)
