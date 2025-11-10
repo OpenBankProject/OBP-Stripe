@@ -51,6 +51,8 @@ https://apisandbox-subscriptions.openbankproject.com/webhook/subscriptions
 At November 10 2025
 we are using API version 2023-10-16
 
+Note: To find Stripe webhooks go to the dashboard and then Developer and then webhooks
+You must make sure there is a webhook setup for Sandbox1 as well as Production.
 
 
 
