@@ -173,8 +173,12 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 	if session.Values["authenticated"] != nil {
 		data.Authenticated = session.Values["authenticated"].(bool)
 
-		// Retrieve OBP_USER_ID from sesion
+		// Retrieve OBP_USER_ID and username from session
 		OBP_USER_ID := session.Values["OBP_USER_ID"].(string)
+		OBP_USERNAME := ""
+		if session.Values["OBP_USERNAME"] != nil {
+			OBP_USERNAME = session.Values["OBP_USERNAME"].(string)
+		}
 
 		/* DEBUG
 
@@ -192,7 +196,8 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 		// Get STRIPE_CUSTOMER_ID attribute for display panel
 		stripeCustomerID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", OBP_USER_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Printf("error getting stripe customer ID for home page: %s", err)
+			log.Printf("INFO: Home page - User %s (%s) does not have STRIPE_CUSTOMER_ID attribute (new user or not subscribed yet)",
+				OBP_USER_ID, OBP_USERNAME)
 		}
 		if stripeCustomerID == "" {
 			data.StripeCustomerID = "None"
@@ -219,7 +224,8 @@ func handleHomePage(w http.ResponseWriter, r *http.Request) {
 		// Check if user has an active subscription, set template data accordingly
 		subscriptionAttribute, err := getOBPUserAttribute("SUBSCRIPTION", OBP_USER_ID, serverDirectLoginToken)
 		if err != nil {
-			log.Printf("error getting subscription for home page: %s", err)
+			log.Printf("INFO: Home page - User %s (%s) does not have SUBSCRIPTION attribute (not subscribed yet)",
+				OBP_USER_ID, OBP_USERNAME)
 		}
 
 		// Set subscription attribute for display panel
@@ -431,7 +437,8 @@ func handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Use username to get OBP User ID from OBP provider
-	fmt.Printf("%#v", currentUserData)
+	log.Printf("INFO: OAuth callback - User logged in: UserID=%s, Username=%s, Email=%s",
+		currentUserData.UserID, currentUserData.Username, currentUserData.Email)
 
 	session.Values["OBP_USER_ID"] = currentUserData.UserID
 
@@ -626,7 +633,11 @@ func handleCreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
 	// Check if user is already a stripe customer for the checkout session params
 	stripe_customer_ID, err := getOBPUserAttribute("STRIPE_CUSTOMER_ID", obp_user_ID.(string), serverDirectLoginToken)
 	if err != nil {
-		log.Printf("error getting stripe customer ID for OBP user %s, either they are a new customer or there was a problem with OBP: %s", err)
+		log.Printf("INFO: Create checkout - User %s does not have STRIPE_CUSTOMER_ID (new customer), will create during checkout",
+			obp_user_ID.(string))
+	} else if stripe_customer_ID != "" {
+		log.Printf("INFO: Create checkout - User %s already has Stripe Customer ID: %s",
+			obp_user_ID.(string), stripe_customer_ID)
 	}
 
 	// Create stripe checkout session
