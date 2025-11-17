@@ -1,43 +1,48 @@
+/*
+ * OBP Stripe - Base Stylesheet
+ * Legacy compatibility and specific overrides
+ * Most styles have been moved to main.css and forms.css
+ */
+
+/* Legacy top bar (if still used) */
 .top-bar {
-    background-color: #252f2e;
-    height: 150px;
+    background-color: oklch(14.97% 0.03 285.58deg);
+    min-height: 150px;
     margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
 }
 
-body {
-    background-color: #53b363;
-}
-
-.login-container {
-    background-color: aliceblue;
-    padding: 10px;
-    margin-top: 10px;
-}
-
-.subscription-container {
-    background-color: aliceblue;
-    padding: 10px;
-    margin-top: 10px;
-}
-
+/* Subscription card specific styles */
 .subscription-card {
     width: 18rem;
     margin: 0 auto;
 }
 
-.subscribed {
-    background-color: aliceblue;
-    margin-top: 30px;
-    padding: 15px;
-    border-radius: 6px;
+/* Togethere background (legacy gradient background) */
+.togethere-background {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    background: conic-gradient(
+        from 180deg at 50% 50%,
+        oklch(14.97% 0.03 285.58deg) 0deg,
+        oklch(68.5% 0.14 148.36deg) 120deg,
+        oklch(14.97% 0.03 285.58deg) 240deg,
+        oklch(68.5% 0.14 148.36deg) 360deg
+    );
+    height: 275px;
+    z-index: 0;
 }
 
-.heading-dark {
-    color: #252f2e;
+/* Hidden utility */
+.hidden {
+    display: none;
 }
 
-.form-text {
-    margin-top: 0.25rem;
-    font-size: .875em;
-    color: #6c757d;
+/* Visible utility */
+.visible {
+    display: block !important;
 }

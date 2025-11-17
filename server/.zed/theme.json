@@ -1,0 +1,28 @@
+{
+  "name": "OBP-Stripe-Cyan",
+  "author": "Portal/Opey Development Setup",
+  "themes": [
+    {
+      "name": "OBP-Stripe-Cyan",
+      "appearance": "dark",
+      "style": {
+        "background": "#1e1e1e",
+        "foreground": "#d4d4d4",
+        "cursor": "#17BECF",
+        "selection": "#17BECF33",
+        "selected_line_background": "#17BECF11",
+        "line_number": "#858585",
+        "active_line_number": "#17BECF",
+        "find_highlight": "#17BECF",
+        "border": "#17BECF66",
+        "panel_background": "#252526",
+        "panel_focused_border": "#17BECF",
+        "tab_bar_background": "#2d2d30",
+        "tab_active_background": "#17BECF88",
+        "status_bar_background": "#17BECF66",
+        "title_bar_background": "#17BECF44",
+        "toolbar_background": "#37373d"
+      }
+    }
+  ]
+}
