@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gorilla/sessions"
@@ -147,6 +148,8 @@ func main() {
 	http.HandleFunc("/checkout-session", handleCheckoutSession)
 	http.HandleFunc("/customer-portal", handleCustomerPortal)
 	http.HandleFunc("/webhook/subscriptions", handleSubscriptionsWebhook)
+	http.HandleFunc("/status", handleStatus)
+	http.HandleFunc("/status.json", handleStatus)
 	addr := "0.0.0.0:4242"
 	log.Printf("Listening on %s ...", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
@@ -1389,5 +1392,82 @@ func validateOBPStripeUserEntitlements(auth_token string) {
 		log.Printf("INFO: obpstripe user validation successful - all required entitlements present")
 	} else {
 		log.Printf("WARNING: obpstripe user is missing %d required entitlement(s). The application may not function correctly.", len(missingRoles))
+	}
+}
+
+// requiredEnvVars is the list of env vars that handleStatus checks.
+// Order matters — it controls the order shown in the JSON/HTML output.
+var requiredEnvVars = []string{
+	"STRIPE_PUBLISHABLE_KEY",
+	"STRIPE_SECRET_KEY",
+	"BASIC_PRICE_ID",
+	"STUDENT_PRICE_ID",
+	"PRO_PRICE_ID",
+	"DIRECT_LOGIN_USERNAME",
+	"DIRECT_LOGIN_PASSWORD",
+	"DIRECT_LOGIN_CONSUMER_KEY",
+	"API_HOST",
+	"DOMAIN",
+	"TEMPLATE_DIR",
+	"STATIC_DIR",
+	"SESSION_SECRET",
+	"OAUTH_CLIENT_ID",
+	"OAUTH_CLIENT_SECRET",
+	"OAUTH_AUTH_URL",
+	"OAUTH_TOKEN_URL",
+}
+
+type envVarStatus struct {
+	Name  string `json:"name"`
+	OK    bool   `json:"ok"`
+	Set   bool   `json:"set"`
+	Valid bool   `json:"valid"`
+}
+
+type statusResponse struct {
+	OK   bool           `json:"ok"`
+	Vars []envVarStatus `json:"vars"`
+}
+
+// checkEnvVars inspects each required env var. A var is considered valid
+// only if it is set AND contains no whitespace and no '#' — those are
+// the symptoms of an inline-comment in a .env file (which dotenv loaders
+// treat as part of the value), the bug that motivated this endpoint.
+func checkEnvVars() statusResponse {
+	resp := statusResponse{OK: true, Vars: make([]envVarStatus, 0, len(requiredEnvVars))}
+	for _, name := range requiredEnvVars {
+		v := os.Getenv(name)
+		set := v != ""
+		valid := set && !strings.ContainsAny(v, " \t#")
+		if !valid {
+			resp.OK = false
+		}
+		resp.Vars = append(resp.Vars, envVarStatus{Name: name, OK: valid, Set: set, Valid: valid})
+	}
+	return resp
+}
+
+func handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+
+	resp := checkEnvVars()
+
+	wantsJSON := strings.HasSuffix(r.URL.Path, ".json") ||
+		strings.Contains(r.Header.Get("Accept"), "application/json")
+	if wantsJSON {
+		writeJSON(w, resp, nil)
+		return
+	}
+
+	tmpl, err := template.ParseFiles(os.Getenv("TEMPLATE_DIR") + "/status.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := tmpl.Execute(w, resp); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }

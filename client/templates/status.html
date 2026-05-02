@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>OBP-Stripe Status</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+        <link rel="icon" href="/static/img/favicon.ico" type="image/x-icon" />
+
+        <link rel="stylesheet" href="/static/css/normalize.css" />
+        <link rel="stylesheet" href="/static/css/main.css" />
+        <link rel="stylesheet" href="/static/css/forms.css" />
+        <link rel="stylesheet" href="/static/css/base.css" />
+        <link rel="stylesheet" href="/static/css/global.css" />
+
+        <style>
+            .status-table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+            .status-table th, .status-table td {
+                text-align: left; padding: 10px 14px;
+                border-bottom: 1px solid var(--color-surface-200);
+            }
+            .status-table th { font-weight: 600; }
+            .status-badge {
+                display: inline-block; padding: 3px 10px; border-radius: 999px;
+                font-size: 0.85em; font-weight: 600;
+            }
+            .status-badge.ok { background: var(--color-success-500); color: white; }
+            .status-badge.bad { background: var(--color-error-500); color: white; }
+            .status-summary {
+                padding: 14px 18px; border-radius: 8px; margin-bottom: 20px;
+                font-weight: 600;
+            }
+            .status-summary.ok { background: var(--color-success-500); color: white; }
+            .status-summary.bad { background: var(--color-error-500); color: white; }
+        </style>
+    </head>
+    <body>
+        <div class="togethere-background"></div>
+        <div class="sr-root">
+            <div class="sr-main">
+                <header class="sr-header">
+                    <div class="sr-header__logo">
+                        <img src="/static/img/OBP_full_web.png" width="300" alt="OBP Logo"/>
+                    </div>
+                </header>
+
+                <h1>Service Status</h1>
+
+                {{if .OK}}
+                    <div class="status-summary ok">All required environment variables are set and look valid.</div>
+                {{else}}
+                    <div class="status-summary bad">One or more required environment variables are missing or malformed (e.g. inline <code>#</code> comment in the value).</div>
+                {{end}}
+
+                <table class="status-table">
+                    <thead>
+                        <tr>
+                            <th>Environment Variable</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {{range .Vars}}
+                        <tr>
+                            <td><code>{{.Name}}</code></td>
+                            <td>
+                                {{if .OK}}
+                                    <span class="status-badge ok">OK</span>
+                                {{else if not .Set}}
+                                    <span class="status-badge bad">missing</span>
+                                {{else}}
+                                    <span class="status-badge bad">malformed</span>
+                                {{end}}
+                            </td>
+                        </tr>
+                        {{end}}
+                    </tbody>
+                </table>
+
+                <p style="margin-top: 24px;">
+                    JSON version available at <a href="/status.json">/status.json</a>.
+                </p>
+            </div>
+        </div>
+    </body>
+</html>
