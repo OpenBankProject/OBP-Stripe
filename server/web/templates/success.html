@@ -1,0 +1,9 @@
+{{define "content"}}
+  <h1>Thank you for your payment</h1>
+  {{if .Active}}
+    <p>Your subscription is active. Your application can use the product now.</p>
+  {{else}}
+    <p>Stripe is confirming your payment. Your subscription becomes active within a few minutes.</p>
+  {{end}}
+  <a class="app-button" href="/">See your subscriptions</a>
+{{end}}

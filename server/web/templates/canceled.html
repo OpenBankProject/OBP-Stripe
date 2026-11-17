@@ -1,0 +1,6 @@
+{{define "content"}}
+  <h1>Payment not completed</h1>
+  <p>You have not been charged. Your subscription is waiting for payment, and you can pay for it at any time.</p>
+  {{if .SubscriptionID}}<a class="app-button" href="/checkout?api_product_subscription_id={{.SubscriptionID}}">Try again</a>{{end}}
+  <a class="app-link" href="/">See your subscriptions</a>
+{{end}}

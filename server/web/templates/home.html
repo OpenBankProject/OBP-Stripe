@@ -1,0 +1,45 @@
+{{define "content"}}
+{{if .LoggedIn}}
+  <div class="app-userbar">
+    <span>Logged in as {{.Username}}</span>
+    <form action="/logout" method="POST">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
+      <button class="app-button app-button-secondary">Log out</button>
+    </form>
+  </div>
+
+  <h1>Your paid subscriptions</h1>
+  {{if .LoadingProblem}}<p class="app-problem">{{.LoadingProblem}}</p>{{end}}
+  {{if .Subscriptions}}
+    <table class="app-table">
+      <thead><tr><th>Product</th><th>Application (consumer_id)</th><th>Price</th><th>Status</th><th></th></tr></thead>
+      <tbody>
+      {{range .Subscriptions}}
+        <tr>
+          <td>{{.ProductName}}<div class="app-small">{{.BankID}}</div></td>
+          <td class="app-mono">{{.ConsumerID}}</td>
+          <td>{{.Price}} a month</td>
+          <td><span class="app-status app-status-{{.Status}}">{{.StatusText}}</span></td>
+          <td>{{if .CanPay}}<a class="app-button" href="/checkout?api_product_subscription_id={{.SubscriptionID}}">Pay</a>{{end}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else}}
+    <p>You have no subscriptions to products paid for by card. Subscribe your application to a product in the OBP Portal, and it will bring you here to pay.</p>
+  {{end}}
+
+  {{if .HasCustomer}}
+    <h2>Billing</h2>
+    <p>Change your card, download invoices or cancel a subscription in Stripe.</p>
+    <form action="/customer-portal" method="POST">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
+      <button class="app-button">Manage billing</button>
+    </form>
+  {{end}}
+{{else}}
+  <h1>Pay for your API subscriptions</h1>
+  <p>Log in with your OBP account to pay for the API Products your applications subscribe to, and to manage your billing.</p>
+  <a class="app-button" href="/login">Log in</a>
+{{end}}
+{{end}}

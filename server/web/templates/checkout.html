@@ -1,0 +1,16 @@
+{{define "content"}}
+  <h1>Pay for {{.ProductName}}</h1>
+  {{if .Description}}<p>{{.Description}}</p>{{end}}
+  <dl class="app-details">
+    <dt>Price</dt><dd>{{.Price}} a month, until you cancel</dd>
+    <dt>Bank</dt><dd>{{.BankID}}</dd>
+    <dt>Application (consumer_id)</dt><dd class="app-mono">{{.ConsumerID}}</dd>
+  </dl>
+  <p>You will pay on Stripe's secure payment page. Your application gets access as soon as the payment is confirmed.</p>
+  <form action="/checkout" method="POST">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
+    <input type="hidden" name="api_product_subscription_id" value="{{.SubscriptionID}}" />
+    <button class="app-button">Continue to payment</button>
+    <a class="app-link" href="/">Not now</a>
+  </form>
+{{end}}

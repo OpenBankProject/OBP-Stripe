@@ -1,0 +1,12 @@
+# Settings that are not secret. Change the URLs to your installation's.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obp-stripe
+  labels:
+    app.kubernetes.io/name: obp-stripe
+data:
+  DOMAIN: "https://subscriptions.example.com"
+  API_HOST: "https://api.example.com"
+  OAUTH_AUTH_URL: "https://oidc.example.com/obp-oidc/auth"
+  OAUTH_TOKEN_URL: "https://oidc.example.com/obp-oidc/token"

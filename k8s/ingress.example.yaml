@@ -1,0 +1,25 @@
+# An example: adjust the host, ingress class and TLS to your cluster. OBP-Stripe must be reachable
+# from the internet over https, because Stripe sends its webhooks to /webhook/subscriptions and people's
+# browsers come back from Stripe and from the login server.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: obp-stripe
+  labels:
+    app.kubernetes.io/name: obp-stripe
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["subscriptions.example.com"]
+      secretName: obp-stripe-tls
+  rules:
+    - host: subscriptions.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: obp-stripe
+                port:
+                  name: http

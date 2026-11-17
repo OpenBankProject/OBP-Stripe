@@ -1,0 +1,59 @@
+{{define "content"}}
+  <h1>OBP-Stripe status: {{if .OK}}<span class="app-status app-status-active">ready</span>{{else}}<span class="app-status app-status-past_due">needs attention</span>{{end}}</h1>
+  <p class="app-small">Version {{.Version}}. Also as JSON at <a href="/status.json">/status.json</a>.</p>
+
+  <h2>Platform App</h2>
+  {{if .NotMarkedYet}}
+    <p class="app-problem">OBP-Stripe's Consumer is not a Platform App yet. An OBP administrator must mark it (POST /obp/v7.0.0/management/platform-apps), then grant the Scopes below. OBP said: {{.PlatformAppProblem}}</p>
+  {{else if .PlatformAppProblem}}
+    <p class="app-problem">Declaring the Scopes failed: {{.PlatformAppProblem}}</p>
+  {{end}}
+  {{if .ConsumerID}}<p>consumer_id <span class="app-mono">{{.ConsumerID}}</span>, state <strong>{{.PlatformAppState}}</strong>.</p>{{end}}
+  {{if .Scopes}}
+    <table class="app-table">
+      <thead><tr><th>Scope</th><th>Held</th></tr></thead>
+      <tbody>
+      {{range .Scopes}}
+        <tr><td class="app-mono">{{.Scope}}{{if .Optional}} (optional){{end}}</td><td>{{if .Held}}yes{{else}}<strong>no</strong>{{end}}</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{end}}
+
+  <h2>Products billed by Stripe</h2>
+  {{if .CatalogueError}}<p class="app-problem">{{.CatalogueError}}</p>{{end}}
+  {{if not .CatalogueLoaded}}<p>Not loaded yet.</p>{{end}}
+  {{if .Products}}
+    <table class="app-table">
+      <thead><tr><th>BANK_ID:API_PRODUCT_CODE</th><th>Name</th><th>Price</th><th>Stripe Price</th></tr></thead>
+      <tbody>
+      {{range .Products}}
+        <tr>
+          <td class="app-mono">{{.Key}}</td><td>{{.Name}}</td>
+          {{if .Problem}}<td colspan="2" class="app-problem">{{.Problem}}</td>{{else}}<td>{{.Price}}</td><td class="app-mono">{{.PriceID}}</td>{{end}}
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else if .CatalogueLoaded}}
+    <p>No API Product has the attribute BILLING_SYSTEM=stripe.</p>
+  {{end}}
+  {{if .CatalogueSynced}}<p class="app-small">Products read {{.CatalogueSynced}}.</p>{{end}}
+
+  <h2>Last sync with Stripe</h2>
+  {{if .LastSync}}
+    <p>{{.LastSync}}: {{.LastSyncChecked}} Stripe subscriptions checked, {{.LastSyncFailed}} failed.</p>
+  {{else}}
+    <p>Not run yet.</p>
+  {{end}}
+
+  <h2>Settings</h2>
+  <table class="app-table">
+    <thead><tr><th>Environment variable</th><th>Set</th></tr></thead>
+    <tbody>
+    {{range .Settings}}
+      <tr><td class="app-mono">{{.Name}}</td><td>{{if .Set}}yes{{else if .Required}}<strong>no</strong>{{else}}no (default){{end}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+{{end}}
