@@ -127,7 +127,26 @@ func (app *App) routes() http.Handler {
 		writer.Header().Set("Content-Type", "text/plain")
 		_, _ = writer.Write([]byte("ok\n"))
 	})
+	mux.HandleFunc("GET /alive", handleAlive)
+	mux.HandleFunc("GET /health", handleHealth)
 	return securityHeaders(mux)
+}
+
+// handleAlive answers OBP-API's liveness probe: the process is up and serves HTTP. It checks nothing else, so a sick dependency never gets a healthy OBP-Stripe restarted.
+func handleAlive(writer http.ResponseWriter, request *http.Request) {
+	writeLivenessJSON(writer, "true")
+}
+
+// handleHealth answers OBP-API's other liveness probe, with the same meaning as /alive. Readiness and dependencies belong on /status.
+func handleHealth(writer http.ResponseWriter, request *http.Request) {
+	writeLivenessJSON(writer, `{"status":"ok"}`)
+}
+
+// writeLivenessJSON writes a fixed JSON body that a probe must never see from a cache.
+func writeLivenessJSON(writer http.ResponseWriter, body string) {
+	writer.Header().Set("Content-Type", "application/json")
+	writer.Header().Set("Cache-Control", "no-store")
+	_, _ = writer.Write([]byte(body))
 }
 
 // securityHeaders adds headers every page should have.
