@@ -40,3 +40,6 @@ target/
 
 # Zed editor settings, which open_dev_env writes for each project
 .zed/
+
+# Local notes that stay on this machine
+/DO_NOT_COMMIT/
