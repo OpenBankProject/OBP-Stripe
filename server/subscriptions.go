@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/stripe/stripe-go/v76"
@@ -113,11 +115,34 @@ func (synchroniser *Synchroniser) syncFromStripe(ctx context.Context, stripeSubs
 		return nil
 	}
 	if _, err := synchroniser.obpClient.putSubscriptionStatus(ctx, subscriptionID, targetStatus); err != nil {
+		if isStatusTransitionRefused(err) && synchroniser.alreadyHasStatus(ctx, subscriptionID, targetStatus) {
+			// Stripe sends several events for one change, and the person's return from Stripe applies it too.
+			// Another one set this status after this one read the subscription: nothing is left to do.
+			log.Printf("INFO: sync: API Product Subscription %s is already %s, set by another event", subscriptionID, targetStatus)
+			return nil
+		}
 		return fmt.Errorf("setting API Product Subscription %s to %s: %w", subscriptionID, targetStatus, err)
 	}
 	log.Printf("INFO: sync: API Product Subscription %s is now %s (was %s; Stripe subscription %s is %s)",
 		subscriptionID, targetStatus, obpSubscription.Status, stripeSubscription.ID, stripeSubscription.Status)
 	return nil
+}
+
+// obpErrorInvalidStatusTransition is OBP-API's refusal of a status change the subscription cannot make from
+// the status it has, including a change to the status it already has.
+const obpErrorInvalidStatusTransition = "OBP-30563"
+
+// isStatusTransitionRefused reports whether OBP-API refused a status change as an invalid transition.
+func isStatusTransitionRefused(err error) bool {
+	var obpError *OBPError
+	return errors.As(err, &obpError) && obpError.StatusCode == http.StatusBadRequest &&
+		strings.Contains(obpError.Message, obpErrorInvalidStatusTransition)
+}
+
+// alreadyHasStatus reads the API Product Subscription again and says whether it has the status.
+func (synchroniser *Synchroniser) alreadyHasStatus(ctx context.Context, subscriptionID, status string) bool {
+	current, err := synchroniser.obpClient.getSubscription(ctx, subscriptionID)
+	return err == nil && current.Status == status
 }
 
 // recordStripeSubscriptionID stores the Stripe subscription on the API Product Subscription once, so a
