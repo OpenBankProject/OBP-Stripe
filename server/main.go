@@ -7,7 +7,7 @@
 // cancelled when it ends. OBP-API grants and removes access on each status; OBP-Stripe never grants
 // anything itself.
 //
-// OBP-Stripe is an OBP Platform App: it calls OBP-API as itself with a client credentials token and the
+// OBP-Stripe works as an OBP Platform App once an administrator marks its Consumer as one: it calls OBP-API as itself with a client credentials token and the
 // Scopes it declares at startup.
 package main
 
@@ -34,6 +34,8 @@ var webFiles embed.FS
 const syncInterval = 5 * time.Minute
 
 func main() {
+	// Keep log lines for GET /monitoring/log-cache from the first one on
+	startMonitoring()
 	// For local development only: in Kubernetes the settings come from the environment.
 	if _, err := os.Stat(".env"); err == nil {
 		if err := godotenv.Load(); err != nil {
@@ -107,6 +109,7 @@ func (app *App) syncOnce(ctx context.Context) {
 		log.Printf("WARNING: sync: %v", err)
 	}
 	app.platformApp.declare(cycleCtx, app.obpClient, app.catalogue.stripeBankIDs(), app.catalogue.allProductBankIDs())
+	app.setup.refresh(cycleCtx, app.obpClient, app.config)
 	checked, failed := app.synchroniser.syncAll(cycleCtx)
 	app.syncState.record(started, checked, failed)
 	log.Printf("INFO: sync: %d Stripe subscriptions checked, %d failed, in %s", checked, failed, time.Since(started).Round(time.Millisecond))

@@ -1,0 +1,176 @@
+{{define "done"}}{{if .}}<span class="app-status app-status-active">done</span>{{else}}<span class="app-status app-status-past_due">to do</span>{{end}}{{end}}
+{{define "content"}}
+  <h1>Set up OBP-Stripe: {{if .AllDone}}<span class="app-status app-status-active">ready</span>{{else}}<span class="app-status app-status-past_due">not finished</span>{{end}}</h1>
+  <p>OBP-Stripe works as a Platform App: it calls OBP-API as itself, with its own Consumer and the Scopes an administrator grants it. For that, an administrator marks its Consumer as a Platform App (step 2) and grants its Scopes (step 3). OBP-Stripe cannot do either itself. Each step below says whether it is done and how to do it.</p>
+  <form method="post" action="/setup/check" class="app-setup-check">
+    <button class="app-button">Check again</button>
+    <span class="app-small">{{if .CheckedAt}}Last checked {{.CheckedAt}}. OBP-Stripe also checks every 5 minutes.{{else}}Not checked yet.{{end}}</span>
+  </form>
+  {{if .Notice}}<p class="app-notice">{{.Notice}}</p>{{end}}
+  {{if .Problem}}<p class="app-problem">{{.Problem}}</p>{{end}}
+  {{if not .APIManagerURL}}
+    <p class="app-small">OBP-API's app directory has no <span class="app-mono">public_obp_api_manager_url</span>, so this page cannot link to the API Manager. Do the steps below in the API Manager's Platform Apps page yourself, or set that entry in OBP-API.</p>
+  {{end}}
+
+  <h2>1. OBP-Stripe's Consumer {{template "done" .ConsumerDone}}</h2>
+  {{if .ConsumerDone}}
+    <p>OBP-Stripe logs in to OBP as the Consumer <strong>{{.ConsumerName}}</strong>, consumer_id <span class="app-mono">{{.ConsumerID}}</span>.</p>
+  {{else}}
+    <p>Create a Consumer for OBP-Stripe in OBP, and put its client ID and secret in <span class="app-mono">OAUTH_CLIENT_ID</span> and <span class="app-mono">OAUTH_CLIENT_SECRET</span>.</p>
+    {{if .ConsumerProblem}}<p class="app-problem">OBP-Stripe could not find out which Consumer it is: {{.ConsumerProblem}}</p>{{end}}
+  {{end}}
+  <p class="app-small">The Consumer's redirect URL must be <span class="app-mono">{{.CallbackURL}}</span>, so people can log in.</p>
+
+  <h2>2. Mark it as a Platform App {{template "done" .MarkedDone}}</h2>
+  {{if .MarkedDone}}
+    <p>OBP accepts OBP-Stripe as a Platform App.</p>
+  {{else}}
+    <p>An OBP administrator with the Role <span class="app-mono">CanCreatePlatformApp</span> marks OBP-Stripe's Consumer as a Platform App.</p>
+    {{if .PlatformAppsURL}}<p><a class="app-button" href="{{.PlatformAppsURL}}">Mark it in the API Manager</a></p>{{end}}
+    <p class="app-small">Then click Check again here.</p>
+  {{end}}
+  {{if .DeclareProblem}}<p class="app-problem">Declaring the Scopes failed: {{.DeclareProblem}}</p>{{end}}
+
+  <h2>3. Grant its Scopes {{template "done" .ScopesDone}}</h2>
+  {{if not .MarkedDone}}
+    <p>OBP-Stripe says which Scopes it needs once its Consumer is marked as a Platform App (step 2).</p>
+  {{else}}
+    {{if .ScopesDone}}
+      <p>OBP-Stripe holds every Scope it needs.{{if .MissingScopes}} An optional one is not held: it is only needed if API Products are not public on this OBP-API.{{end}}</p>
+    {{else}}
+      <p>An administrator grants each Scope that is not held yet.</p>
+      {{if .PlatformAppsURL}}<p><a class="app-button" href="{{.PlatformAppsURL}}">Grant them in the API Manager</a></p>{{end}}
+    {{end}}
+    <table class="app-table">
+      <thead><tr><th>Role</th><th>bank_id</th><th>Needed for</th><th>Held</th></tr></thead>
+      <tbody>
+      {{range .Scopes}}
+        <tr>
+          <td class="app-mono">{{.RoleName}}</td>
+          <td class="app-mono">{{if .BankID}}{{.BankID}}{{else}}(system){{end}}</td>
+          <td>{{.NeededFor}}</td>
+          <td>{{if .Held}}yes{{else if .Optional}}no (optional){{else}}<strong>no</strong>{{end}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+    <p class="app-small">OBP-Stripe asks for the bank Scopes at each bank that has an API Product billed by Stripe, so add the products (step 4) first.</p>
+  {{end}}
+
+  <h2>4. API Products billed by Stripe {{template "done" .ProductsDone}}</h2>
+  {{if .CatalogueError}}<p class="app-problem">{{.CatalogueError}}</p>{{end}}
+  {{if .Products}}
+    <table class="app-table">
+      <thead><tr><th>BANK_ID:API_PRODUCT_CODE</th><th>Name</th><th>Price</th><th>Stripe Price</th></tr></thead>
+      <tbody>
+      {{range .Products}}
+        <tr>
+          <td class="app-mono">{{.Key}}</td><td>{{.Name}}</td>
+          {{if .Problem}}<td colspan="2" class="app-problem">{{.Problem}}</td>{{else}}<td>{{.Price}}</td><td class="app-mono">{{.PriceID}}</td>{{end}}
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  {{else if .CatalogueLoaded}}
+    <p>No API Product is billed by Stripe yet.</p>
+  {{else}}
+    <p>The API Products have not been read yet.</p>
+  {{end}}
+  <p class="app-small">A product is billed by Stripe when it has the attribute <span class="app-mono">BILLING_SYSTEM=stripe</span>, a <span class="app-mono">monthly_subscription_amount</span> above zero and a <span class="app-mono">monthly_subscription_currency</span>.{{if .ProductsURL}} See all products in <a href="{{.ProductsURL}}">the API Manager</a>.{{end}}</p>
+  {{if .LoggedIn}}
+    <p class="app-small">Logged in as {{.Admin.Username}}. The forms below use your own Roles in OBP: <span class="app-mono">CanCreateApiProduct</span> and <span class="app-mono">CanCreateApiProductAttribute</span> at the bank, or <span class="app-mono">CanUpdateApiProductAttribute</span> to change an existing <span class="app-mono">BILLING_SYSTEM</span>.</p>
+    {{if .Admin.LoadingProblem}}<p class="app-problem">{{.Admin.LoadingProblem}}</p>{{end}}
+
+    <h3>Bill an existing product with Stripe</h3>
+    {{if .Admin.Candidates}}
+      <table class="app-table">
+        <thead><tr><th>BANK_ID:API_PRODUCT_CODE</th><th>Name</th><th>Price</th><th></th></tr></thead>
+        <tbody>
+        {{range .Admin.Candidates}}
+          <tr>
+            <td class="app-mono">{{.Key}}</td><td>{{.Name}}</td>
+            {{if .HasPrice}}
+              <td>{{.Price}}</td>
+              <td>
+                <form method="post" action="/setup/bill-product">
+                  <input type="hidden" name="csrf_token" value="{{$.Admin.CSRFToken}}" />
+                  <input type="hidden" name="bank_id" value="{{.BankID}}" />
+                  <input type="hidden" name="api_product_code" value="{{.APIProductCode}}" />
+                  <button class="app-button">Bill with Stripe</button>
+                </form>
+              </td>
+            {{else}}
+              <td colspan="2" class="app-small">Needs a monthly price above zero and a currency first.</td>
+            {{end}}
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p>There is no other API Product.</p>
+    {{end}}
+
+    <h3>Create a demo product</h3>
+    <p>This makes your API Collection <span class="app-mono">{{.Admin.DemoCollection}}</span> with one endpoint, <span class="app-mono">{{.Admin.DemoOperationID}}</span>, which needs the bank Role <span class="app-mono">CanGetCustomersAtOneBank</span>. It then makes an API Product for it, billed by Stripe. When a developer pays for it, OBP-API gives their app that Role as a Scope, and takes it away when the subscription is cancelled.</p>
+    {{if .Admin.Banks}}
+      <form method="post" action="/setup/demo-product" class="app-setup-form">
+        <input type="hidden" name="csrf_token" value="{{.Admin.CSRFToken}}" />
+        <label>Bank
+          <select name="bank_id" required>
+            {{range .Admin.Banks}}<option value="{{.BankID}}">{{.BankID}}{{if .FullName}} ({{.FullName}}){{end}}</option>{{end}}
+          </select>
+        </label>
+        <label>Product code <input name="api_product_code" value="{{.Admin.DemoCode}}{{if .Admin.DemoProductTaken}}-2{{end}}" required /></label>
+        <label>Name <input name="name" value="{{.Admin.DemoName}}" required /></label>
+        <label>Monthly price <input name="amount" value="{{.Admin.DemoAmount}}" inputmode="decimal" required /></label>
+        <label>Currency <input name="currency" value="{{.Admin.DemoCurrency}}" maxlength="3" required /></label>
+        <button class="app-button">Create the demo product</button>
+      </form>
+    {{else}}
+      <p>No bank could be read, so the demo product cannot be made here.</p>
+    {{end}}
+  {{else}}
+    <p>Log in as an OBP administrator to bill an existing product with Stripe, or to create a demo product, here.</p>
+    <p><a class="app-button" href="/login?return_to=%2Fsetup">Log in</a></p>
+  {{end}}
+
+  <h2>5. Stripe secret key {{template "done" .StripeKeyDone}}</h2>
+  {{if .StripeKeyDone}}
+    <p>The key works. It is a <strong>{{if .Stripe.Livemode}}live{{else}}test{{end}}</strong> key{{if .Stripe.Livemode}}: real cards are charged{{else}}: use test cards such as 4242 4242 4242 4242{{end}}.</p>
+  {{else}}
+    <p>Put the secret key from Stripe (Developers, API keys) in <span class="app-mono">STRIPE_SECRET_KEY</span> and restart OBP-Stripe.</p>
+    {{if .Stripe.KeyProblem}}<p class="app-problem">Stripe said: {{.Stripe.KeyProblem}}</p>{{end}}
+  {{end}}
+
+  <h2>6. Stripe customer portal {{template "done" .PortalDone}}</h2>
+  {{if .PortalDone}}
+    <p>The customer portal is active, so people can change their card, see invoices and cancel.</p>
+  {{else}}
+    <p>In Stripe, open Settings, Billing, Customer portal, and activate it.</p>
+    {{if .Stripe.PortalProblem}}<p class="app-problem">OBP-Stripe could not check it: {{.Stripe.PortalProblem}}</p>{{end}}
+  {{end}}
+
+  <h2>7. Stripe webhook {{template "done" (or .WebhookDone (and .LocalDomain .WebhookSecretDone))}}</h2>
+  {{if .LocalDomain}}
+    <p>OBP-Stripe runs on this machine, so Stripe cannot reach it. Forward the events with the Stripe CLI, and put the <span class="app-mono">whsec_…</span> it prints in <span class="app-mono">STRIPE_WEBHOOK_SECRET</span>:</p>
+    <p class="app-mono">stripe listen --forward-to {{.WebhookURL}}</p>
+    <p class="app-small">Without it, payments still arrive through the sync every 5 minutes.</p>
+  {{else if .WebhookDone}}
+    <p>Stripe sends the events OBP-Stripe needs to <span class="app-mono">{{.WebhookURL}}</span>.</p>
+  {{else}}
+    <p>In Stripe, open Developers, Webhooks, and add an endpoint <span class="app-mono">{{.WebhookURL}}</span> with these events. Put its signing secret in <span class="app-mono">STRIPE_WEBHOOK_SECRET</span> and restart OBP-Stripe.</p>
+    <ul>{{range .WebhookEvents}}<li class="app-mono">{{.}}</li>{{end}}</ul>
+    {{if .Stripe.WebhookMissingEvents}}<p class="app-problem">The endpoint is there but does not send: {{range $index, $event := .Stripe.WebhookMissingEvents}}{{if $index}}, {{end}}{{$event}}{{end}}.</p>{{end}}
+    {{if .Stripe.WebhookProblem}}<p class="app-problem">OBP-Stripe could not check it: {{.Stripe.WebhookProblem}}</p>{{end}}
+  {{end}}
+  {{if .WebhookSecretDone}}
+    <p>The last event with a good signature arrived {{.LastWebhookAt}}, so <span class="app-mono">STRIPE_WEBHOOK_SECRET</span> is right.</p>
+  {{else}}
+    <p class="app-small">No Stripe event has arrived since OBP-Stripe started, so it cannot tell yet whether <span class="app-mono">STRIPE_WEBHOOK_SECRET</span> is right. A wrong secret shows as "signature check failed" in its log.</p>
+  {{end}}
+
+  <h2>8. The Portal</h2>
+  <p>Set the Portal's <span class="app-mono">PUBLIC_SUBSCRIPTIONS_URL</span> to <span class="app-mono">{{.Domain}}</span> and restart it. The Portal then sends developers here to pay for products billed by Stripe. OBP-Stripe cannot check this.</p>
+
+  <p class="app-small">For the settings, the last sync and the same facts as JSON, see <a href="/status">/status</a>.</p>
+{{end}}

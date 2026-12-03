@@ -33,9 +33,10 @@ type APIProduct struct {
 }
 
 type APIProductAttribute struct {
-	Name     string `json:"name"`
-	Value    string `json:"value"`
-	IsActive *bool  `json:"is_active"`
+	APIProductAttributeID string `json:"api_product_attribute_id"`
+	Name                  string `json:"name"`
+	Value                 string `json:"value"`
+	IsActive              *bool  `json:"is_active"`
 }
 
 // attribute returns the value of an active attribute, matching the name case-insensitively.

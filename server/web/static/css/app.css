@@ -19,3 +19,7 @@
 .app-status-requested { background: #e0e7ff; color: #3730a3; }
 .app-status-past_due { background: #fef3c7; color: #92400e; }
 .app-status-suspended { background: #fee2e2; color: #991b1b; }
+.app-setup-check { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0 8px; }
+.app-notice { color: #065f46; }
+.app-setup-form { display: grid; gap: 8px; max-width: 420px; }
+.app-setup-form label { display: grid; gap: 4px; }

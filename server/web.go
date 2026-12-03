@@ -47,6 +47,7 @@ type App struct {
 	catalogue    *Catalogue
 	synchroniser *Synchroniser
 	platformApp  *PlatformAppState
+	setup        *SetupState
 	syncState    *SyncState
 	sessionStore *sessions.CookieStore
 	oauthConfig  *oauth2.Config
@@ -76,6 +77,7 @@ func newApp(config *Config) (*App, error) {
 		catalogue:    newCatalogue(obpClient),
 		synchroniser: &Synchroniser{obpClient: obpClient},
 		platformApp:  &PlatformAppState{},
+		setup:        &SetupState{},
 		syncState:    &SyncState{},
 		sessionStore: sessionStore,
 		oauthConfig: &oauth2.Config{
@@ -95,7 +97,7 @@ func parsePages() (map[string]*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
-	pageNames := []string{"home", "checkout", "success", "canceled", "message", "status"}
+	pageNames := []string{"home", "checkout", "success", "canceled", "message", "status", "setup"}
 	pages := map[string]*template.Template{}
 	for _, pageName := range pageNames {
 		page, err := template.New("layout.html").ParseFS(templateFiles, "layout.html", pageName+".html")
@@ -123,13 +125,20 @@ func (app *App) routes() http.Handler {
 	mux.HandleFunc("POST /webhook/subscriptions", app.handleWebhook)
 	mux.HandleFunc("GET /status", app.handleStatus)
 	mux.HandleFunc("GET /status.json", app.handleStatus)
+	mux.HandleFunc("GET /setup", app.handleSetup)
+	mux.HandleFunc("POST /setup/check", app.handleSetupCheck)
+	mux.HandleFunc("POST /setup/bill-product", app.handleSetupBillProduct)
+	mux.HandleFunc("POST /setup/demo-product", app.handleSetupDemoProduct)
 	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "text/plain")
 		_, _ = writer.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /alive", handleAlive)
 	mux.HandleFunc("GET /health", handleHealth)
-	return securityHeaders(mux)
+	// This app's log cache and Telemetry for a monitor such as Senti, guarded by OBP Roles (see monitoring.go)
+	mux.HandleFunc("GET /monitoring/log-cache/{level}", app.handleLogCache)
+	mux.HandleFunc("GET /monitoring/telemetry", app.handleTelemetry)
+	return securityHeaders(timeRequests(mux))
 }
 
 // handleAlive answers OBP-API's liveness probe: the process is up and serves HTTP. It checks nothing else, so a sick dependency never gets a healthy OBP-Stripe restarted.

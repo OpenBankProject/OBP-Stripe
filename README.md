@@ -24,7 +24,7 @@ See `docs/API_PRODUCT_SUBSCRIPTION_PLAN.md` in OBP-API for the whole design.
 - **Customer.** A person's Stripe customer is kept in their non-personal user attribute `STRIPE_CUSTOMER_ID`, so one customer pays for all their subscriptions. The Stripe subscription is recorded on the API Product Subscription as the attribute `STRIPE_SUBSCRIPTION_ID`.
 - **Billing page.** Logged-in people see their paid subscriptions at `/`, and open Stripe's billing page there to change their card, download invoices or cancel.
 
-## OBP-Stripe is a Platform App
+## OBP-Stripe works as a Platform App
 
 OBP-Stripe calls OBP-API as itself, with a client credentials token of its own Consumer. It needs no administrator's password. At startup and every 5 minutes it declares the Scopes it needs with `PUT /obp/v7.0.0/consumers/current/platform-app`:
 
@@ -40,11 +40,11 @@ OBP-Stripe calls OBP-API as itself, with a client credentials token of its own C
 To set it up:
 
 1. Create a Consumer for OBP-Stripe in OBP. Its redirect URL is `DOMAIN/callback`. People log in through it, and OBP-Stripe gets its own token through it.
-2. Start OBP-Stripe. Open `/status`. It shows the Consumer's consumer_id, and says that the Consumer is not a Platform App yet.
+2. Start OBP-Stripe. Open `/setup`, which goes through the steps below one by one and says which are done. It shows the Consumer's consumer_id, and links to the API Manager's Platform Apps page when OBP-API's app directory has `public_obp_api_manager_url`.
 3. An OBP administrator marks the Consumer as a Platform App (`POST /obp/v7.0.0/management/platform-apps`, Role `CanCreatePlatformApp`), for example in the API Manager.
-4. Within 5 minutes OBP-Stripe declares its Scopes. The administrator grants them to the Consumer, and `/status` shows which ones are held.
+4. OBP-Stripe declares its Scopes within 5 minutes, or at once when you click Check again on `/setup`. The administrator grants them to the Consumer, and `/setup` shows which ones are held.
 5. In Stripe, add a webhook endpoint `DOMAIN/webhook/subscriptions` with the events `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`. Put its signing secret in `STRIPE_WEBHOOK_SECRET`. Turn on the customer portal in Stripe's billing settings.
-6. Give the API Products to be paid for by card the attribute `BILLING_SYSTEM=stripe`, a `monthly_subscription_amount` above zero and a `monthly_subscription_currency`.
+6. Give the API Products to be paid for by card the attribute `BILLING_SYSTEM=stripe`, a `monthly_subscription_amount` above zero and a `monthly_subscription_currency`. An administrator logged in on `/setup` can do this there, or create a demo product, with their own Roles. OBP-Stripe's Consumer needs no extra Scopes for it.
 7. Set the Portal's `PUBLIC_SUBSCRIPTIONS_URL` to OBP-Stripe's `DOMAIN`.
 
 ## Settings
@@ -100,4 +100,19 @@ kubectl apply -k k8s/                                          # after editing k
 | `POST /customer-portal` | Stripe's billing page |
 | `POST /webhook/subscriptions` | Stripe webhooks |
 | `GET /login`, `GET /callback`, `POST /logout` | login with OBP-OIDC |
+| `GET /setup` | setting OBP-Stripe up, step by step |
+| `POST /setup/check` | checks the setup now instead of at the next sync (at most once every 10 seconds) |
+| `POST /setup/bill-product` | gives an existing API Product `BILLING_SYSTEM=stripe`, with the logged-in administrator's own Roles |
+| `POST /setup/demo-product` | creates a demo API Collection and an API Product billed by Stripe, with the logged-in administrator's own Roles |
 | `GET /status`, `GET /status.json`, `GET /healthz` | for operators |
+| `GET /monitoring/log-cache/{level}`, `GET /monitoring/telemetry` | the log cache and Telemetry, for a monitor such as Senti |
+
+## Monitoring
+
+OBP-Stripe serves its recent log lines and how it is running in the same shape as OBP-API and the other OBP apps, so Senti finds it through OBP-API's app directory (`public_obp_stripe_url`) and reads it like them.
+
+- `GET /monitoring/log-cache/{level}` (`trace`, `debug`, `info`, `warning`, `error` or `all`, with optional `limit` and `offset`) returns the latest log lines, newest first, up to 1,000 of each level. A line's level is the prefix it is logged with (`INFO:`, `WARNING:`, `ERROR:`); every line is still written to standard error as before.
+- `GET /monitoring/telemetry` (optional `name_prefix`) returns each route's request count and times (`stripe.http.requests`, by method, route pattern and status class), the count and times of OBP-Stripe's own calls to OBP-API (`stripe.obp_api.calls`, by outcome: `2xx`, `4xx`, `5xx` or `network_error`), the uptime and the memory used, and the commit it was built from.
+- `/status` lists these endpoints and the Roles each needs, under Monitoring.
+- Both need an OBP-API token as a Bearer header, and OBP-API decides whether the token may use the same Roles OBP-API's own endpoints need: `CanGetSystemLogCache<Level>` or `CanGetSystemLogCacheAll`, and `CanGetTelemetry`. Its answer is kept for a minute.
+- The commit comes from Go's build information when the binary is built in a git checkout, or from `GIT_COMMIT`: build the image with `--build-arg GIT_COMMIT=$(git rev-parse HEAD)`.

@@ -15,9 +15,7 @@ import (
 
 // handleWebhook receives Stripe events. Each event only says which Stripe subscription changed:
 // OBP-Stripe reads that subscription again and applies its current state, so events arriving twice or
-// out of order do no harm. The Stripe webhook endpoint should send checkout.session.completed,
-// customer.subscription.created, customer.subscription.updated, customer.subscription.deleted,
-// invoice.paid and invoice.payment_failed.
+// out of order do no harm. The Stripe webhook endpoint should send the events in stripeWebhookEvents.
 func (app *App) handleWebhook(writer http.ResponseWriter, request *http.Request) {
 	payload, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 65536))
 	if err != nil {
@@ -33,6 +31,7 @@ func (app *App) handleWebhook(writer http.ResponseWriter, request *http.Request)
 		http.Error(writer, "bad signature", http.StatusBadRequest)
 		return
 	}
+	app.setup.recordWebhook()
 
 	ctx, cancel := context.WithTimeout(request.Context(), 25*time.Second)
 	defer cancel()
