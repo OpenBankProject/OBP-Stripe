@@ -1,6 +1,6 @@
 {{define "content"}}
   <h1>OBP-Stripe status: {{if .OK}}<span class="app-status app-status-active">ready</span>{{else}}<span class="app-status app-status-past_due">needs attention</span>{{end}}</h1>
-  <p class="app-small">Version {{.Version}}. Also as JSON at <a href="/status.json">/status.json</a>.</p>
+  <p class="app-small">Version {{.Version}}. Also as JSON at <a href="/status.json">/status.json</a>. To set OBP-Stripe up step by step, see <a href="/setup">/setup</a>.</p>
 
   <h2>Platform App</h2>
   {{if .NotMarkedYet}}
@@ -46,6 +46,17 @@
   {{else}}
     <p>Not run yet.</p>
   {{end}}
+
+  <h2>Monitoring</h2>
+  <p>This app's log cache and Telemetry, for a monitor such as Senti. Send an OBP-API token as a Bearer header; OBP-API decides whether it may use the Role.</p>
+  <table class="app-table">
+    <thead><tr><th>Endpoint</th><th>Roles</th></tr></thead>
+    <tbody>
+    {{range .Monitoring}}
+      <tr><td class="app-mono">GET {{.Path}}</td><td class="app-mono">{{.Roles}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
 
   <h2>Settings</h2>
   <table class="app-table">

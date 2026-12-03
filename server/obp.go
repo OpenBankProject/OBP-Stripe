@@ -153,10 +153,14 @@ func (client *OBPClient) call(ctx context.Context, token, method, path string, r
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
+	started := time.Now()
 	response, err := client.httpClient.Do(request)
 	if err != nil {
+		// Timed for GET /monitoring/telemetry as stripe.obp_api.calls, by outcome
+		monitor.recordOBPAPICall(0, time.Since(started).Seconds())
 		return fmt.Errorf("%s %s failed: %w", method, path, err)
 	}
+	monitor.recordOBPAPICall(response.StatusCode, time.Since(started).Seconds())
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 10<<20))
 	if err != nil {

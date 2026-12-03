@@ -69,6 +69,9 @@ type StatusPage struct {
 	LastSync        string `json:"last_sync,omitempty"`
 	LastSyncChecked int    `json:"last_sync_checked"`
 	LastSyncFailed  int    `json:"last_sync_failed"`
+
+	// The /monitoring endpoints (log cache and Telemetry, for a monitor such as Senti) and the Roles each needs
+	Monitoring []MonitoringEndpoint `json:"monitoring"`
 }
 
 func formatTime(moment time.Time) string {
@@ -79,7 +82,7 @@ func formatTime(moment time.Time) string {
 }
 
 func (app *App) statusPage() StatusPage {
-	page := StatusPage{OK: true, Version: appVersion, Scopes: []StatusScope{}, Products: []StatusProduct{}}
+	page := StatusPage{OK: true, Version: appVersion, Scopes: []StatusScope{}, Products: []StatusProduct{}, Monitoring: monitoringEndpoints()}
 	for _, item := range app.config.settings() {
 		page.Settings = append(page.Settings, StatusSetting{Name: item.name, Set: *item.target != "", Required: item.required})
 	}
