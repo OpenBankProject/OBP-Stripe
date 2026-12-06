@@ -129,6 +129,7 @@ func (app *App) routes() http.Handler {
 	mux.HandleFunc("POST /setup/check", app.handleSetupCheck)
 	mux.HandleFunc("POST /setup/bill-product", app.handleSetupBillProduct)
 	mux.HandleFunc("POST /setup/demo-product", app.handleSetupDemoProduct)
+	mux.HandleFunc("POST /setup/request-roles", app.handleSetupRequestRoles)
 	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "text/plain")
 		_, _ = writer.Write([]byte("ok\n"))

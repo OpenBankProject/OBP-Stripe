@@ -1,5 +1,6 @@
 /* OBP-Stripe page styles, on top of the OBP Portal theme. */
-.app-main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+/* A solid panel: main.css makes it slightly see-through with a blur, which lets the page's green and dark background wash out the text on long pages. */
+.sr-main.app-main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; background: #fff; backdrop-filter: none; }
 .app-header { margin-bottom: 24px; }
 .app-userbar { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-bottom: 16px; }
 .app-userbar form { margin: 0; }
@@ -11,8 +12,10 @@
 .app-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; word-break: break-all; }
 .app-small { font-size: 0.85em; opacity: 0.75; }
 .app-problem { color: #a4262c; }
-.app-button { display: inline-block; padding: 8px 16px; border-radius: 6px; border: 0; background: #1f6f43; color: #fff; text-decoration: none; cursor: pointer; font-size: 1em; }
-.app-button-secondary { background: #6b7280; }
+/* A link styled as a button keeps white text: main.css colours links, and its a:hover rule is more specific than one class. align-self stops a button stretching across a flex column. */
+.app-button, a.app-button, a.app-button:visited, a.app-button:hover, a.app-button:focus { display: inline-block; align-self: flex-start; width: auto; padding: 8px 16px; border-radius: 6px; border: 0; background: #1f6f43; color: #fff; text-decoration: none; cursor: pointer; font-size: 1em; font-weight: 600; }
+.app-button:hover, a.app-button:hover { background: #17573a; color: #fff; text-decoration: none; }
+.app-button-secondary, .app-button-secondary:hover { background: #4b5563; }
 .app-link { margin-left: 12px; }
 .app-status { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.85em; background: #e5e7eb; color: #111; }
 .app-status-active { background: #d1fae5; color: #065f46; }
@@ -23,3 +26,6 @@
 .app-notice { color: #065f46; }
 .app-setup-form { display: grid; gap: 8px; max-width: 420px; }
 .app-setup-form label { display: grid; gap: 4px; }
+.app-setup-inline { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; margin: 8px 0; }
+.app-setup-inline label { display: grid; gap: 4px; }
+.app-setup-login { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

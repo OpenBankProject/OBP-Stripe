@@ -2,6 +2,17 @@
 {{define "content"}}
   <h1>Set up OBP-Stripe: {{if .AllDone}}<span class="app-status app-status-active">ready</span>{{else}}<span class="app-status app-status-past_due">not finished</span>{{end}}</h1>
   <p>OBP-Stripe works as a Platform App: it calls OBP-API as itself, with its own Consumer and the Scopes an administrator grants it. For that, an administrator marks its Consumer as a Platform App (step 2) and grants its Scopes (step 3). OBP-Stripe cannot do either itself. Each step below says whether it is done and how to do it.</p>
+  {{if .LoggedIn}}
+    <div class="app-userbar">
+      <span>Logged in as {{.Admin.Username}}</span>
+      <form action="/logout" method="POST">
+        <input type="hidden" name="csrf_token" value="{{.Admin.CSRFToken}}" />
+        <button class="app-button app-button-secondary">Log out</button>
+      </form>
+    </div>
+  {{else}}
+    <p class="app-setup-login">Some steps in setup will be easier if you log in here. <a class="app-button" href="/login?return_to=%2Fsetup">Log in</a></p>
+  {{end}}
   <form method="post" action="/setup/check" class="app-setup-check">
     <button class="app-button">Check again</button>
     <span class="app-small">{{if .CheckedAt}}Last checked {{.CheckedAt}}. OBP-Stripe also checks every 5 minutes.{{else}}Not checked yet.{{end}}</span>
@@ -78,8 +89,38 @@
   {{end}}
   <p class="app-small">A product is billed by Stripe when it has the attribute <span class="app-mono">BILLING_SYSTEM=stripe</span>, a <span class="app-mono">monthly_subscription_amount</span> above zero and a <span class="app-mono">monthly_subscription_currency</span>.{{if .ProductsURL}} See all products in <a href="{{.ProductsURL}}">the API Manager</a>.{{end}}</p>
   {{if .LoggedIn}}
-    <p class="app-small">Logged in as {{.Admin.Username}}. The forms below use your own Roles in OBP: <span class="app-mono">CanCreateApiProduct</span> and <span class="app-mono">CanCreateApiProductAttribute</span> at the bank, or <span class="app-mono">CanUpdateApiProductAttribute</span> to change an existing <span class="app-mono">BILLING_SYSTEM</span>.</p>
+    <p class="app-small">Logged in as {{.Admin.Username}}. The forms below use your own Roles in OBP, listed under Your Roles.</p>
     {{if .Admin.LoadingProblem}}<p class="app-problem">{{.Admin.LoadingProblem}}</p>{{end}}
+
+    <h3>Your Roles</h3>
+    {{if .Admin.RolesProblem}}<p class="app-problem">{{.Admin.RolesProblem}}</p>{{end}}
+    {{if .Admin.Roles}}
+      <table class="app-table">
+        <thead><tr><th>Role</th><th>Needed for</th><th>You hold it at</th><th>You have requested it at</th></tr></thead>
+        <tbody>
+        {{range .Admin.Roles}}
+          <tr>
+            <td class="app-mono">{{.RoleName}}</td>
+            <td>{{.NeededFor}}</td>
+            <td class="app-mono">{{range $index, $bankID := .HeldAt}}{{if $index}}, {{end}}{{$bankID}}{{else}}<strong>no bank</strong>{{end}}</td>
+            <td class="app-mono">{{range $index, $bankID := .RequestedAt}}{{if $index}}, {{end}}{{$bankID}}{{else}}none{{end}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    {{end}}
+    {{if .Admin.Banks}}
+      <form method="post" action="/setup/request-roles" class="app-setup-inline">
+        <input type="hidden" name="csrf_token" value="{{.Admin.CSRFToken}}" />
+        <label>Bank
+          <select name="bank_id" required>
+            {{range .Admin.Banks}}<option value="{{.BankID}}">{{.BankID}}{{if .FullName}} ({{.FullName}}){{end}}</option>{{end}}
+          </select>
+        </label>
+        <button class="app-button">Request the missing Roles at this bank</button>
+      </form>
+      <p class="app-small">This sends an Entitlement Request for each of these Roles you neither hold nor have requested at that bank. An administrator approves it{{if .Admin.EntitlementRequestsURL}} in <a href="{{.Admin.EntitlementRequestsURL}}">the API Manager's Entitlement Requests page</a>{{else}} in the API Manager{{end}}.</p>
+    {{end}}
 
     <h3>Bill an existing product with Stripe</h3>
     {{if .Admin.Candidates}}
@@ -138,7 +179,21 @@
   {{if .StripeKeyDone}}
     <p>The key works. It is a <strong>{{if .Stripe.Livemode}}live{{else}}test{{end}}</strong> key{{if .Stripe.Livemode}}: real cards are charged{{else}}: use test cards such as 4242 4242 4242 4242{{end}}.</p>
   {{else}}
-    <p>Put the secret key from Stripe (Developers, API keys) in <span class="app-mono">STRIPE_SECRET_KEY</span> and restart OBP-Stripe.</p>
+    <ol>
+      <li>Log in to the Stripe dashboard at <a href="https://dashboard.stripe.com">dashboard.stripe.com</a>. If you are testing, choose a sandbox in the account menu (top left), for example Test mode or one you made. Each sandbox has its own keys, products, customers, webhooks and customer portal, so do every Stripe step on this page in the same sandbox.</li>
+      <li>Open <strong>Developers, API keys</strong>.</li>
+      <li>Under Standard keys, reveal and copy the <strong>Secret key</strong>. It starts with <span class="app-mono">sk_test_</span> in a sandbox and <span class="app-mono">sk_live_</span> in live mode. Not the Publishable key, which starts with <span class="app-mono">pk_</span>.</li>
+      <li>Put it in <span class="app-mono">STRIPE_SECRET_KEY</span>, with no quotes and no comment on the same line, and restart OBP-Stripe:
+        <ul>
+          <li><strong>Running locally:</strong> in the <span class="app-mono">.env</span> file in OBP-Stripe's <span class="app-mono">server</span> folder{{if .EnvFilePath}} (this OBP-Stripe reads <span class="app-mono">{{.EnvFilePath}}</span>){{end}}, as the line <span class="app-mono">STRIPE_SECRET_KEY=sk_test_…</span>. Then stop OBP-Stripe and start it again.</li>
+          <li><strong>In Kubernetes:</strong> in the Secret <span class="app-mono">obp-stripe</span>, which the Deployment <span class="app-mono">obp-stripe</span> reads its settings from. Add <span class="app-mono">-n NAMESPACE</span> if it is not in your current namespace:
+            <p class="app-mono">kubectl patch secret obp-stripe --type merge -p '{"stringData":{"STRIPE_SECRET_KEY":"sk_live_…"}}'</p>
+            <p class="app-mono">kubectl rollout restart deployment obp-stripe</p>
+            The pods read the Secret only when they start, so the restart is needed.</li>
+        </ul>
+      </li>
+      <li>When it has restarted, click Check again.</li>
+    </ol>
     {{if .Stripe.KeyProblem}}<p class="app-problem">Stripe said: {{.Stripe.KeyProblem}}</p>{{end}}
   {{end}}
 

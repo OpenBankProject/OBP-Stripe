@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -228,6 +230,9 @@ type SetupPage struct {
 	LoggedIn bool
 	Admin    SetupAdmin
 
+	// EnvFilePath is the .env file OBP-Stripe read its settings from, or empty when there is none, as in Kubernetes.
+	EnvFilePath string
+
 	Domain      string
 	CallbackURL string
 	WebhookURL  string
@@ -273,6 +278,7 @@ func (app *App) setupPage() SetupPage {
 		WebhookURL:    app.config.Domain + "/webhook/subscriptions",
 		LocalDomain:   isLocalURL(app.config.Domain),
 		WebhookEvents: stripeWebhookEvents,
+		EnvFilePath:   envFilePath(),
 	}
 
 	app.setup.mutex.RLock()
@@ -347,6 +353,18 @@ func (app *App) setupPage() SetupPage {
 	return page
 }
 
+// envFilePath returns the full path of the .env file in the working directory, which main loads at startup, or an empty string when there is none.
+func envFilePath() string {
+	if _, err := os.Stat(".env"); err != nil {
+		return ""
+	}
+	absolutePath, err := filepath.Abs(".env")
+	if err != nil {
+		return ""
+	}
+	return absolutePath
+}
+
 // isLocalURL reports whether a URL points at this machine.
 func isLocalURL(rawURL string) bool {
 	parsed, err := url.Parse(rawURL)
@@ -376,6 +394,9 @@ func (app *App) handleSetup(writer http.ResponseWriter, request *http.Request) {
 		page.Admin = app.loadSetupAdmin(ctx, accessToken)
 		page.Admin.Username = sessionString(session, sessionUsername)
 		page.Admin.CSRFToken = app.csrfToken(writer, request, session)
+		if page.APIManagerURL != "" {
+			page.Admin.EntitlementRequestsURL = page.APIManagerURL + "/rbac/entitlement-requests"
+		}
 	}
 	app.render(writer, http.StatusOK, "setup", page)
 }

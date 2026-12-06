@@ -68,6 +68,12 @@ type SetupAdmin struct {
 	DemoOperationID  string
 	DemoCollection   string
 	DemoProductTaken bool
+
+	// Roles are the Roles the forms need, with where the person holds or has requested each.
+	Roles        []SetupRole
+	RolesProblem string
+	// EntitlementRequestsURL is the API Manager's page where an administrator approves requests, or empty when the API Manager's URL is not known.
+	EntitlementRequestsURL string
 }
 
 // loadSetupAdmin reads the banks and the API Products the person can see, with their login.
@@ -109,6 +115,12 @@ func (app *App) loadSetupAdmin(ctx context.Context, accessToken string) SetupAdm
 		admin.Candidates = append(admin.Candidates, candidate)
 	}
 	sort.Slice(admin.Candidates, func(left, right int) bool { return admin.Candidates[left].Key < admin.Candidates[right].Key })
+
+	roles, err := app.loadSetupRoles(ctx, accessToken)
+	if err != nil {
+		admin.RolesProblem = err.Error()
+	}
+	admin.Roles = roles
 	return admin
 }
 
@@ -190,7 +202,8 @@ func (app *App) handleSetupDemoProduct(writer http.ResponseWriter, request *http
 		app.finishSetupForm(writer, request, "", fmt.Sprintf("Creating the API Product %s failed: %v", productKey(bankID, apiProductCode), err), err)
 		return
 	}
-	if err := app.obpClient.setBillingSystemStripe(ctx, accessToken, bankID, apiProductCode); err != nil {
+	// The product is new, so it has no BILLING_SYSTEM yet: add the attribute without reading the product first.
+	if err := app.obpClient.createBillingSystemStripe(ctx, accessToken, bankID, apiProductCode); err != nil {
 		app.finishSetupForm(writer, request, "", fmt.Sprintf("The API Product %s was created, but giving it BILLING_SYSTEM=stripe failed: %v", productKey(bankID, apiProductCode), err), err)
 		return
 	}
@@ -204,6 +217,9 @@ func (app *App) finishSetupForm(writer http.ResponseWriter, request *http.Reques
 	if err != nil && isOBPStatus(err, http.StatusUnauthorized) {
 		app.loginAgain(writer, request)
 		return
+	}
+	if problem != "" {
+		problem += missingRoleHint(err)
 	}
 	session := app.session(request)
 	session.Values[sessionSetupNotice] = notice
@@ -261,13 +277,21 @@ func (client *OBPClient) setBillingSystemStripe(ctx context.Context, userToken, 
 	if err := client.asUser(ctx, userToken, http.MethodGet, productPath, nil, &product); err != nil {
 		return err
 	}
-	attribute := map[string]any{"name": "BILLING_SYSTEM", "type": "STRING", "value": "stripe", "is_active": true}
 	for _, existing := range product.Attributes {
 		if strings.EqualFold(existing.Name, "BILLING_SYSTEM") && existing.APIProductAttributeID != "" {
-			return client.asUser(ctx, userToken, http.MethodPut, productPath+"/attributes/"+pathEscape(existing.APIProductAttributeID), attribute, nil)
+			return client.asUser(ctx, userToken, http.MethodPut, productPath+"/attributes/"+pathEscape(existing.APIProductAttributeID), billingSystemStripe, nil)
 		}
 	}
-	return client.asUser(ctx, userToken, http.MethodPost, productPath+"/attribute", attribute, nil)
+	return client.asUser(ctx, userToken, http.MethodPost, productPath+"/attribute", billingSystemStripe, nil)
+}
+
+// billingSystemStripe is the attribute that makes a product billed by Stripe.
+var billingSystemStripe = map[string]any{"name": "BILLING_SYSTEM", "type": "STRING", "value": "stripe", "is_active": true}
+
+// createBillingSystemStripe adds BILLING_SYSTEM=stripe to a product that has no BILLING_SYSTEM attribute, such as one just created.
+func (client *OBPClient) createBillingSystemStripe(ctx context.Context, userToken, bankID, apiProductCode string) error {
+	return client.asUser(ctx, userToken, http.MethodPost,
+		obpV600+"/banks/"+pathEscape(bankID)+"/api-products/"+pathEscape(apiProductCode)+"/attribute", billingSystemStripe, nil)
 }
 
 // ensureDemoCollection returns the id of the person's demo API Collection, creating it and adding its endpoint if needed.
